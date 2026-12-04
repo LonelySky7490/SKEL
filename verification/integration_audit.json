@@ -1,0 +1,12 @@
+{
+  "synthetic": true,
+  "status": "passed",
+  "training_runs": 6,
+  "completed_tasks": 30,
+  "logical_slots": 2,
+  "budget_pause": true,
+  "orphan_adoption": true,
+  "frozen_before_test": true,
+  "idempotent_rerun": true,
+  "time": 1796317001.414304
+}

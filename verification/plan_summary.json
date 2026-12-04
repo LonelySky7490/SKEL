@@ -1,0 +1,48 @@
+{
+  "code_hash": "792ee039c568eeac39acbc0b91fba65c394cb33ea23659366c316fa77b5c1032",
+  "core_factors": [
+    "C1_rectify",
+    "C2_temperature",
+    "C3_student_ce",
+    "C4_padding_mask",
+    "C5_student_center",
+    "C6_center_mask",
+    "C7_fg_clusters",
+    "C8_prompt_axis"
+  ],
+  "secondary_factors": [
+    "S1_cosine_kd",
+    "S2_aux_lower",
+    "S3_aux_warmup",
+    "S4_aux_encoded",
+    "S5_backbone_eval",
+    "S6_cosine_lr",
+    "S7_adamw",
+    "S8_ema",
+    "S9_center_stopgrad",
+    "S10_query_mask",
+    "S11_local_attention",
+    "S12_temporal_adjacency",
+    "S13_audio_context",
+    "S14_weak_augmentation",
+    "S15_class_balance",
+    "S16_focal",
+    "S17_spherical_centers"
+  ],
+  "profiles": {
+    "balanced": {
+      "hypothesis_memberships": 72,
+      "distinct_configurations": 72,
+      "core_singletons": 8,
+      "exact_core_pairs": 28,
+      "all_core_subsets": 46
+    },
+    "full": {
+      "hypothesis_memberships": 554,
+      "distinct_configurations": 551,
+      "core_singletons": 8,
+      "exact_core_pairs": 28,
+      "all_core_subsets": 256
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "data_root": "./ovave_dataset_preprocessed",
+  "weights": "./.checkpoints/imagebind_huge.pth",
+  "output_root": "./experiments/4090_compact",
+  "gpu_ids": [
+    0
+  ],
+  "workers": 4,
+  "cpu_threads": 4,
+  "deterministic": true,
+  "save_every": 20,
+  "log_every": 20,
+  "wall_budget_hours": 72,
+  "profile": "balanced",
+  "seed": 54321,
+  "confirmation_seeds": [
+    54321,
+    12345,
+    2026
+  ],
+  "screen_epochs": 2,
+  "screen_train_fraction": 0.1,
+  "screen_val_fraction": 0.15,
+  "full_epochs": 10,
+  "full_candidates": 2,
+  "confirm_candidates": 1,
+  "interaction_core": 1,
+  "interaction_secondary": 2,
+  "enable_tuning": true,
+  "base_overrides": {
+    "amp": "bf16"
+  }
+}

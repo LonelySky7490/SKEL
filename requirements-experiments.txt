@@ -1,0 +1,14 @@
+# PyTorch wheels installed separately by scripts/setup_linux.sh (CUDA 11.8).
+# No pytorchvideo or video decoder needed: this pipeline reads WAV + PNG/JPEG.
+numpy==1.26.4
+scipy==1.15.3
+scikit-learn==1.7.2
+timm==0.4.5
+einops==0.8.1
+ftfy==6.3.1
+regex==2024.11.6
+iopath==0.1.10
+fvcore==0.1.5.post20221221
+Pillow==11.3.0
+soundfile==0.13.1
+pytest==8.4.2

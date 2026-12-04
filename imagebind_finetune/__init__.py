@@ -1,3 +1,1 @@
-from imagebind_finetune import data
-from imagebind_finetune.models import imagebind_model as imagebind_model_fully
-from imagebind_finetune.models.imagebind_model import ModalityType
+"""ImageBind model package. Import submodules explicitly (no video IO side effects)."""

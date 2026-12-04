@@ -27,7 +27,7 @@ class DistanceAdj(nn.Module):
     def forward(self, batch_size, seq_len, n_heads):
         arith = np.arange(seq_len).reshape(-1, 1)
         dist = pdist(arith, metric='cityblock').astype(np.float32)
-        dist = torch.from_numpy(squareform(dist)).cuda()
+        dist = torch.from_numpy(squareform(dist)).to(self.w.device)
         # dist = torch.from_numpy(squareform(dist))
         # dist = torch.exp(-self.sigma * dist ** 2) # no use
         dist = torch.exp(-torch.abs(self.w * dist ** 2 - self.b))
@@ -50,7 +50,7 @@ class MultiHeadAttention(nn.Module):
         self.v = nn.Linear(d_model, dim_v)
         self.o = nn.Linear(dim_v, d_model)
 
-        self.norm_fact = 1 / math.sqrt(dim_k)
+        self.norm_fact = 1 / math.sqrt(dim_k // n_heads)
         self.act = nn.Softmax(dim=-1)
         self.alpha = nn.Parameter(torch.FloatTensor([0]))
 
@@ -146,7 +146,7 @@ class TransformerEncoder(nn.Module):
             adj = self.loc_adj(q.shape[0], q.shape[1], self.n_heads) # [bs, n_heads, 10, 10]
         mask = None
         if self.use_mask_in_attn:
-            mask = self.get_mask(self.win_size, q.shape[1], q.shape[0])
+            mask = self.get_mask(self.win_size, q.shape[1], q.shape[0]).to(q.device)
         # Multi-Head Attention, post-LayerNorm is used.
         x = q + self.self_attn(q, k, v, mask, adj) # [bs, 10, d_model]
         x = self.norm1(x) # [bs, 10, d_model]
@@ -168,7 +168,7 @@ class TransformerEncoder(nn.Module):
             for k in range(w_len):
                 m[j, min(max(j - w_len // 2 + k, 0), temporal_scale - 1)] = 1.
 
-        m = m.repeat(bs, self.n_heads, 1, 1).cuda() # [bs, n_head, 10, 10]
+        m = m.repeat(bs, self.n_heads, 1, 1) # [bs, n_head, 10, 10]
         # m = m.repeat(bs, self.n_heads, 1, 1) # [bs, n_head, 10, 10]
         return m
 
@@ -222,7 +222,8 @@ class TemporalAttentionModule(nn.Module):
 
     def forward(self, a_tokens, v_tokens):
 
-        # ori_a, ori_v = a_tokens, v_tokens
+        # Optional reuse of existing cross attention, isolated as an extra experiment.
+        use_cross = getattr(self, "use_cross_attention", False)
         for blk_id, blk in enumerate(self.a_sa_blocks):
             a_tokens = blk(a_tokens, a_tokens, a_tokens)
         a_sa_tokens = a_tokens
@@ -252,6 +253,14 @@ class TemporalAttentionModule(nn.Module):
         #! only self attention
         a_tokens = a_sa_tokens
         v_tokens = v_sa_tokens
+        if use_cross:
+            # Synchronous updates: each modality reads the same self-attention outputs.
+            a_cross, v_cross = a_sa_tokens, v_sa_tokens
+            for blk in self.a_xa_blocks:
+                a_cross = blk(a_cross, v_sa_tokens, v_sa_tokens)
+            for blk in self.v_xa_blocks:
+                v_cross = blk(v_cross, a_sa_tokens, a_sa_tokens)
+            a_tokens, v_tokens = a_cross, v_cross
         #! only cross attention
         # a_tokens = a_xa_tokens
         # v_tokens = v_xa_tokens
@@ -265,7 +274,7 @@ class TemporalAttentionModule(nn.Module):
         # # pdb.set_trace()
 
         if  torch.sum(a_tokens.isnan()) > 0 or torch.sum(v_tokens.isnan()) > 0:
-            pdb.set_trace()
+            raise FloatingPointError("Non-finite temporal features")
 
         return a_tokens, v_tokens
 
@@ -310,7 +319,8 @@ class TemporalLinearModule(nn.Module):
 
     def forward(self, a_tokens, v_tokens):
 
-        # ori_a, ori_v = a_tokens, v_tokens
+        # Optional reuse of existing cross attention, isolated as an extra experiment.
+        use_cross = getattr(self, "use_cross_attention", False)
         for blk_id, blk in enumerate(self.a_sa_blocks):
             a_tokens = blk(a_tokens)
         a_sa_tokens = a_tokens
@@ -352,7 +362,7 @@ class TemporalLinearModule(nn.Module):
         # # pdb.set_trace()
 
         if  torch.sum(a_tokens.isnan()) > 0 or torch.sum(v_tokens.isnan()) > 0:
-            pdb.set_trace()
+            raise FloatingPointError("Non-finite temporal features")
 
         return a_tokens, v_tokens
 

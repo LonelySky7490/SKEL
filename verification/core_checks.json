@@ -1,0 +1,14 @@
+{
+  "synthetic": true,
+  "status": "passed",
+  "training_runs": 9,
+  "test_evaluations": 9,
+  "budget_pause_resume": true,
+  "frozen_before_test": true,
+  "idempotent_rerun": true,
+  "logical_slots": 2,
+  "core_entry_sha256": "60998c79783d464c610e4cac9cbd72893e8d800af9958790f69665a7edf22ed3",
+  "unit_tests_passed": 7,
+  "existing_files_verified_unchanged": 82,
+  "original_balanced_configurations": 72
+}

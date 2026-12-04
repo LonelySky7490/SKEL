@@ -85,8 +85,15 @@ class AttentiveManifoldAdapter(nn.Module):
         self.norm = nn.LayerNorm(embed_dim)
         self.dropout = nn.Dropout(0.1)
 
-    def forward(self, text_tokens):
-        attn_weights = self.attn_pool(text_tokens)
+    def forward(self, text_tokens, eos_index=None):
+        if eos_index is None:
+            attn_weights = self.attn_pool(text_tokens)
+        else:
+            scores = self.attn_pool[0](text_tokens)
+            positions = torch.arange(text_tokens.size(0), device=text_tokens.device)
+            valid = positions[:, None] <= eos_index[None, :]
+            scores = scores.masked_fill(~valid[..., None], float('-inf'))
+            attn_weights = scores.softmax(dim=0)
         text_sig = (text_tokens * attn_weights).sum(dim=0)
         
         shared_feat = text_sig
@@ -172,6 +179,7 @@ class ImageBindModel(nn.Module):
     ):
         super().__init__()
 
+        self.exp_options = {}
         self.modality_preprocessors = self._create_modality_preprocessors(
             video_frames, vision_embed_dim, kernel_size, text_embed_dim,
             audio_embed_dim, audio_kernel_size, audio_stride, audio_num_mel_bins, audio_target_len,
@@ -433,13 +441,31 @@ class ImageBindModel(nn.Module):
             return centers + torch.randn_like(centers) * scale * mask
         return centers
 
+    def _inject_attention(self, layer, query, centers, valid, foreground):
+        if not self.exp_options.get('center_key_mask', False):
+            return layer(query=query, key=centers, value=centers, need_weights=False)[0]
+        if valid is None:
+            raise ValueError('center_key_mask requires an explicit validity mask')
+        active = valid.any(dim=1)
+        result = torch.zeros_like(query)
+        if active.any():
+            out = layer(query=query[active], key=centers[active], value=centers[active],
+                        key_padding_mask=~valid[active], need_weights=False)[0]
+            result[active] = out
+        if self.exp_options.get('center_query_mask', False):
+            if foreground is None:
+                raise ValueError('Missing foreground query mask')
+            result = result * foreground.unsqueeze(-1)
+        return result
+
     def forward(self, inputs):
         outputs = {}
         inputs_temp = {}
         reduce_flag = {}
         
         for modality_key, modality_value in inputs.items():
-            if modality_key == 'raw_guide_centers' or modality_key == 'raw_audio_guide_centers': continue
+            if modality_key not in ('text', 'audio', 'vision'): continue
+            if modality_key == 'text' and '_cached_text' in inputs: continue
             reduce_list = (modality_value.ndim >= 5)
             if reduce_list:
                 B, S = modality_value.shape[:2]
@@ -454,66 +480,79 @@ class ImageBindModel(nn.Module):
 
 ## --- TEXT ---
         text_modality_key = 'text'
-        text_trunk_inputs = inputs_temp[text_modality_key]['trunk']
-        text_head_inputs = inputs_temp[text_modality_key]['head']
-        text_transformer_blocks = self.modality_trunks[text_modality_key].blocks
-        text_tokens = text_trunk_inputs['tokens']
+        if '_cached_text' in inputs:
+            text_modality_value = inputs['_cached_text']
+        else:
+            text_trunk_inputs = inputs_temp[text_modality_key]['trunk']
+            text_head_inputs = inputs_temp[text_modality_key]['head']
+            text_transformer_blocks = self.modality_trunks[text_modality_key].blocks
+            text_tokens = text_trunk_inputs['tokens']
         
-        if self.modality_trunks[text_modality_key].pre_transformer_layer:
-            text_tokens = self.modality_trunks[text_modality_key].pre_transformer_layer(text_tokens)
+            if self.modality_trunks[text_modality_key].pre_transformer_layer:
+                text_tokens = self.modality_trunks[text_modality_key].pre_transformer_layer(text_tokens)
         
-        outputs['raw_text_input'] = text_tokens.detach().clone() 
-        outputs['aux_loss'] = torch.tensor(0.0, device=text_tokens.device)
-        outputs['prompts'] = None 
+            outputs['raw_text_input'] = text_tokens.detach().clone() 
+            outputs['aux_loss'] = torch.tensor(0.0, device=text_tokens.device)
+            outputs['prompts'] = None 
 
-        if self.manifold_align_flag:
-            manifold_prompts = self.manifold_adapter(text_tokens)
-            prompts_batch = manifold_prompts.permute(1, 0, 2) 
-            prompts_norm = F.normalize(prompts_batch, p=2, dim=-1)
-            gram_batch = torch.bmm(prompts_norm, prompts_norm.transpose(1, 2))
-            N = prompts_batch.shape[1]
-            B_size = prompts_batch.shape[0]
-            eye = torch.eye(N, device=prompts_batch.device).unsqueeze(0).expand(B_size, -1, -1)
-            diversity_loss = ((gram_batch - eye) ** 2).sum() / (B_size * N * (N - 1))
-            outputs['aux_loss'] = diversity_loss
+            if self.manifold_align_flag:
+                eos_index = text_head_inputs['seq_len'] if self.exp_options.get('prompt_padding_mask', False) else None
+                manifold_prompts = self.manifold_adapter(text_tokens, eos_index=eos_index)
+                prompts_batch = manifold_prompts.permute(1, 0, 2) 
+                prompts_norm = F.normalize(prompts_batch, p=2, dim=-1)
+                gram_batch = torch.bmm(prompts_norm, prompts_norm.transpose(1, 2))
+                N = prompts_batch.shape[1]
+                B_size = prompts_batch.shape[0]
+                eye = torch.eye(N, device=prompts_batch.device).unsqueeze(0).expand(B_size, -1, -1)
+                diversity_loss = ((gram_batch - eye) ** 2).sum() / (B_size * N * (N - 1))
+                outputs['aux_loss'] = diversity_loss
 
-            outputs['prompts'] = manifold_prompts.permute(1, 0, 2).detach().clone() 
-            if 'seq_len' in text_head_inputs:
-                text_head_inputs['seq_len'] = text_head_inputs['seq_len'] + manifold_prompts.shape[0]
-            text_tokens = torch.cat([manifold_prompts, text_tokens], dim=0)
+                outputs['prompts'] = manifold_prompts.permute(1, 0, 2).detach().clone() 
+                if 'seq_len' in text_head_inputs:
+                    text_head_inputs['seq_len'] = text_head_inputs['seq_len'] + manifold_prompts.shape[0]
+                text_tokens = torch.cat([manifold_prompts, text_tokens], dim=0)
 
-            original_mask = text_trunk_inputs['attn_mask']
-            if original_mask is not None:
-                N = manifold_prompts.shape[0]
-                L = original_mask.shape[0]
-                new_mask = torch.zeros((L + N, L + N), device=original_mask.device, dtype=original_mask.dtype)
-                new_mask[N:, N:] = original_mask
-                new_mask[:N, N:] = float("-inf")
-                text_trunk_inputs['attn_mask'] = new_mask
+                original_mask = text_trunk_inputs['attn_mask']
+                if original_mask is not None:
+                    N = manifold_prompts.shape[0]
+                    L = original_mask.shape[0]
+                    new_mask = torch.zeros((L + N, L + N), device=original_mask.device, dtype=original_mask.dtype)
+                    new_mask[N:, N:] = original_mask
+                    new_mask[:N, N:] = float("-inf")
+                    text_trunk_inputs['attn_mask'] = new_mask
 
-        for blk in text_transformer_blocks:
-            text_tokens = blk(text_tokens, attn_mask=text_trunk_inputs['attn_mask'])
+            for blk in text_transformer_blocks:
+                text_tokens = blk(text_tokens, attn_mask=text_trunk_inputs['attn_mask'])
         
-        if self.modality_trunks[text_modality_key].post_transformer_layer:
-            text_tokens = self.modality_trunks[text_modality_key].post_transformer_layer(text_tokens)
+            if self.modality_trunks[text_modality_key].post_transformer_layer:
+                text_tokens = self.modality_trunks[text_modality_key].post_transformer_layer(text_tokens)
 
-        if self.manifold_align_flag:
-            N = self.manifold_token_num
-            encoded_prompts = text_tokens[:N, :, :]
-            encoded_prompts = encoded_prompts.permute(1, 0, 2)
-            text_projector = self.modality_heads[text_modality_key].proj
-            encoded_prompts = text_projector(encoded_prompts) 
-            encoded_prompts = F.normalize(encoded_prompts, dim=-1)
-            outputs['prompts_proj'] = encoded_prompts 
+            if self.manifold_align_flag:
+                N = self.manifold_token_num
+                # post_transformer_layer has changed [L,C,D] to [C,L,D].
+                # Keep the original behavior as a controlled baseline factor.
+                if self.exp_options.get('prompt_layout_fix', False):
+                    encoded_prompts = text_tokens[:, :N, :]
+                else:
+                    encoded_prompts = text_tokens[:N, :, :].permute(1, 0, 2)
+                text_projector = self.modality_heads[text_modality_key].proj
+                encoded_prompts = text_projector(encoded_prompts) 
+                encoded_prompts = F.normalize(encoded_prompts, dim=-1)
+                outputs['prompts_proj'] = encoded_prompts
+                if self.exp_options.get('aux_space', 'pre') == 'encoded':
+                    gram = encoded_prompts @ encoded_prompts.transpose(-1, -2)
+                    count = encoded_prompts.size(1)
+                    identity = torch.eye(count, device=gram.device, dtype=gram.dtype)
+                    outputs['aux_loss'] = (gram - identity).square().sum() / (gram.size(0) * count * (count - 1))
             
-        text_modality_value = text_tokens
-        text_modality_value = self.modality_heads[text_modality_key](text_modality_value, **text_head_inputs)
-        text_modality_value = self.modality_postprocessors[text_modality_key](text_modality_value)
-        if reduce_flag[text_modality_key]:
-            text_modality_value = text_modality_value.reshape(B, S, -1)
+            text_modality_value = text_tokens
+            text_modality_value = self.modality_heads[text_modality_key](text_modality_value, **text_head_inputs)
+            text_modality_value = self.modality_postprocessors[text_modality_key](text_modality_value)
+            if reduce_flag[text_modality_key]:
+                text_modality_value = text_modality_value.reshape(B, S, -1)
             
-        if self.text_tune_flag:
-            text_modality_value = text_modality_value + torch.sigmoid(self.task_res_alpha) * self.task_res_text_learner(text_modality_value)
+            if self.text_tune_flag:
+                text_modality_value = text_modality_value + torch.sigmoid(self.task_res_alpha) * self.task_res_text_learner(text_modality_value)
 
         if ModalityType.AUDIO not in inputs_temp or ModalityType.VISION not in inputs_temp:
             outputs[text_modality_key] = text_modality_value
@@ -594,6 +633,11 @@ class ImageBindModel(nn.Module):
 ## Student
         vision_final_feat = vision_student
         audio_final_feat = audio_student
+        outputs['vision_student'] = vision_student
+        outputs['audio_student'] = audio_student
+        if self.exp_options.get('center_feature', 'raw') == 'student':
+            outputs['video_features_for_cl'] = F.normalize(vision_student, dim=-1)
+            outputs['audio_features_for_cl'] = F.normalize(audio_student, dim=-1)
 ## 3. Teacher ImageBind -> -> ()
         if self.use_cluster_module and self.training:
 ## Student Loss (Student Teacher)
@@ -607,7 +651,8 @@ class ImageBindModel(nn.Module):
                 projected_centers = self._ablate_centers(projected_centers, 'v')
                 
                 q = self.norm_video(vision_student)
-                attn_out, _ = self.cross_attn(query=q, key=projected_centers, value=projected_centers, need_weights=False)
+                attn_out = self._inject_attention(self.cross_attn, q, projected_centers,
+                                                   inputs.get('valid_centers_v'), inputs.get('foreground_mask'))
                 
 ## Teacher = ImageBind +
                 vision_final_feat = vision_student + self.cross_attn_dropout(attn_out)
@@ -620,7 +665,8 @@ class ImageBindModel(nn.Module):
                 projected_audio_centers = self._ablate_centers(projected_audio_centers, 'a')
                 
                 q_a = self.norm_audio(audio_student)
-                attn_out_a, _ = self.audio_cross_attn(query=q_a, key=projected_audio_centers, value=projected_audio_centers, need_weights=False)
+                attn_out_a = self._inject_attention(self.audio_cross_attn, q_a, projected_audio_centers,
+                                                     inputs.get('valid_centers_a'), inputs.get('foreground_mask'))
                 
 ## Teacher = ImageBind +
                 audio_final_feat = audio_student + self.audio_cross_attn_dropout(attn_out_a)
@@ -644,7 +690,7 @@ def imagebind_huge(pretrained=False, spatial_av_attn_layer_ids=([0], [0]), sattn
                     semantic_ablation_v='none',
                     semantic_ablation_a='none',
                     semantic_noise_scale_v=1.0,
-                    semantic_noise_scale_a=1.0):
+                    semantic_noise_scale_a=1.0, pretrained_path=None):
     model = ImageBindModel(
         vision_embed_dim=1280, vision_num_blocks=32, vision_num_heads=16,
         text_embed_dim=1024, text_num_blocks=24, text_num_heads=16,
@@ -662,20 +708,17 @@ def imagebind_huge(pretrained=False, spatial_av_attn_layer_ids=([0], [0]), sattn
         semantic_noise_scale_a=semantic_noise_scale_a,
     )
 
-    def initialize_imagebind_weights(model):
-        imagebind_model_dict = model.state_dict()
-        pretrained_path = '/home/liuchi/OV-AVEL/checkpoint/imagebind_huge.pth'
-        if not os.path.exists(pretrained_path): pretrained_path = ".checkpoints/imagebind_huge.pth"
-        
-        if os.path.exists(pretrained_path):
-            pretrained_state_dicts = torch.load(pretrained_path)
-            state_dict = {k : v for k, v in pretrained_state_dicts.items() if k in imagebind_model_dict.keys()}
-            imagebind_model_dict.update(state_dict)
-            print(f"==> Load pretrained Imagemodel parameters from {pretrained_path}")
-            model.load_state_dict(imagebind_model_dict)
-        else:
-             print("==> Pretrained path not found, skipping loading.")
-        return model
-
-    if pretrained: model = initialize_imagebind_weights(model)
+    if pretrained:
+        if pretrained_path is None or not os.path.isfile(pretrained_path):
+            raise FileNotFoundError(f'ImageBind checkpoint is required: {pretrained_path}')
+        state = torch.load(pretrained_path, map_location='cpu', weights_only=False)
+        if 'state_dict' in state:
+            state = state['state_dict']
+        pretrained_state = {k.removeprefix('module.'): v for k, v in state.items()}
+        required = {k for k in model.state_dict() if k.startswith(('modality_preprocessors.',
+                    'modality_trunks.', 'modality_heads.', 'modality_postprocessors.'))}
+        missing = required - pretrained_state.keys()
+        if missing:
+            raise ValueError(f'Incomplete ImageBind weights: {len(missing)} keys missing; {sorted(missing)[:5]}')
+        model.load_state_dict({k: v for k, v in pretrained_state.items() if k in model.state_dict()}, strict=False)
     return model
