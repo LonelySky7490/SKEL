@@ -1,3 +1,4 @@
+import os
 from easydict import EasyDict as edict
 import yaml
 import pdb
@@ -8,7 +9,7 @@ default config
 cfg = edict()
 cfg.TRAIN_BG_CLASS_ID = 46 # train
 cfg.TOTAL_BG_CLASS_ID = 67 # total
-cfg.DATA_BASE_DIR = "./ovave_dataset_preprocessed"
+cfg.DATA_BASE_DIR = os.environ.get("SKEL_DATA_DIR", "./ovave_dataset_preprocessed")
 ## '''
 cfg.META_CSV_PATH = "./meta_anno_files/ovave_dataset_meta.csv"
 ## cfg.META_CSV_PATH = "./meta_anno_files/ovave_trainratio0.75_meta.csv"

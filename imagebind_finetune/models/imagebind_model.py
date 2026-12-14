@@ -23,6 +23,7 @@ from imagebind_finetune.models.multimodal_preprocessors import (AudioPreprocesso
 from imagebind_finetune.models.transformer import MultiheadAttention, SimpleTransformer
 
 from layers.temporal_av_attn_layer import TemporalAttentionModule, TemporalLinearModule
+from abcd import pool_text, project_prompts
 
 import pdb
 
@@ -85,9 +86,8 @@ class AttentiveManifoldAdapter(nn.Module):
         self.norm = nn.LayerNorm(embed_dim)
         self.dropout = nn.Dropout(0.1)
 
-    def forward(self, text_tokens):
-        attn_weights = self.attn_pool(text_tokens)
-        text_sig = (text_tokens * attn_weights).sum(dim=0)
+    def forward(self, text_tokens, eot_idx=None):
+        text_sig = pool_text(text_tokens, self.attn_pool, eot_idx)
         
         shared_feat = text_sig
         
@@ -169,6 +169,9 @@ class ImageBindModel(nn.Module):
         semantic_ablation_a='none',
         semantic_noise_scale_v=1.0,
         semantic_noise_scale_a=1.0,
+        fix_prompt_axis=False,
+        mask_prompt_padding=False,
+        guide_full_fg=False,
     ):
         super().__init__()
 
@@ -213,6 +216,9 @@ class ImageBindModel(nn.Module):
             self.task_res_text_learner = nn.Linear(text_embed_dim, feat_dim, bias=False)
             self.task_res_alpha = nn.Parameter(torch.FloatTensor([float('-inf')])) 
 
+        self.fix_prompt_axis = fix_prompt_axis
+        self.mask_prompt_padding = mask_prompt_padding
+        self.guide_full_fg = guide_full_fg
         self.manifold_align_flag = manifold_align_flag
         self.manifold_token_num = manifold_token_num
         if self.manifold_align_flag:
@@ -467,7 +473,8 @@ class ImageBindModel(nn.Module):
         outputs['prompts'] = None 
 
         if self.manifold_align_flag:
-            manifold_prompts = self.manifold_adapter(text_tokens)
+            eot_idx = text_head_inputs['seq_len'] if self.mask_prompt_padding else None
+            manifold_prompts = self.manifold_adapter(text_tokens, eot_idx)
             prompts_batch = manifold_prompts.permute(1, 0, 2) 
             prompts_norm = F.normalize(prompts_batch, p=2, dim=-1)
             gram_batch = torch.bmm(prompts_norm, prompts_norm.transpose(1, 2))
@@ -499,13 +506,14 @@ class ImageBindModel(nn.Module):
 
         if self.manifold_align_flag:
             N = self.manifold_token_num
-            encoded_prompts = text_tokens[:N, :, :]
-            encoded_prompts = encoded_prompts.permute(1, 0, 2)
-            text_projector = self.modality_heads[text_modality_key].proj
-            encoded_prompts = text_projector(encoded_prompts) 
-            encoded_prompts = F.normalize(encoded_prompts, dim=-1)
-            outputs['prompts_proj'] = encoded_prompts 
-            
+            guide, full_fg = project_prompts(
+                text_tokens, N, self.modality_heads[text_modality_key].proj,
+                fix_axis=self.fix_prompt_axis, full_fg=self.guide_full_fg and self.training,
+            )
+            outputs['prompts_proj'] = guide
+            if full_fg is not None:
+                outputs['full_fg_prompts'] = full_fg
+
         text_modality_value = text_tokens
         text_modality_value = self.modality_heads[text_modality_key](text_modality_value, **text_head_inputs)
         text_modality_value = self.modality_postprocessors[text_modality_key](text_modality_value)
@@ -644,7 +652,8 @@ def imagebind_huge(pretrained=False, spatial_av_attn_layer_ids=([0], [0]), sattn
                     semantic_ablation_v='none',
                     semantic_ablation_a='none',
                     semantic_noise_scale_v=1.0,
-                    semantic_noise_scale_a=1.0):
+                    semantic_noise_scale_a=1.0,
+                    fix_prompt_axis=False, mask_prompt_padding=False, guide_full_fg=False):
     model = ImageBindModel(
         vision_embed_dim=1280, vision_num_blocks=32, vision_num_heads=16,
         text_embed_dim=1024, text_num_blocks=24, text_num_heads=16,
@@ -660,12 +669,16 @@ def imagebind_huge(pretrained=False, spatial_av_attn_layer_ids=([0], [0]), sattn
         semantic_ablation_a=semantic_ablation_a,
         semantic_noise_scale_v=semantic_noise_scale_v,
         semantic_noise_scale_a=semantic_noise_scale_a,
+        fix_prompt_axis=fix_prompt_axis,
+        mask_prompt_padding=mask_prompt_padding,
+        guide_full_fg=guide_full_fg,
     )
 
     def initialize_imagebind_weights(model):
         imagebind_model_dict = model.state_dict()
         pretrained_path = '/home/liuchi/OV-AVEL/checkpoint/imagebind_huge.pth'
         if not os.path.exists(pretrained_path): pretrained_path = ".checkpoints/imagebind_huge.pth"
+        pretrained_path = os.environ.get("SKEL_IMAGEBIND", pretrained_path)
         
         if os.path.exists(pretrained_path):
             pretrained_state_dicts = torch.load(pretrained_path)

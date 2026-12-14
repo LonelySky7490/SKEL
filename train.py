@@ -23,6 +23,7 @@ from imagebind_finetune.models.imagebind_model import ModalityType
 from einops import rearrange, repeat, reduce
 from dataloader import OVAVE_Dataset
 from config import cfg
+from abcd import full_foreground_pull, fuse_similarities
 import pdb
 
 parser.add_argument('--num_clusters', type=int, default=20, help='Number of clusters for KMeans')
@@ -35,6 +36,11 @@ parser.add_argument('--result_file', type=str, default='',
                     help='If set, write best metric to this file for Optuna to read')
 parser.add_argument('--manifold_token_num', type=int, default=4,
                     help='Number of manifold tokens for Semantic Manifold Alignment')
+
+parser.add_argument('--exp_a', action='store_true', help='Use the class-aligned prompt slice for guidance')
+parser.add_argument('--exp_b', action='store_true', help='Mask positions after EOT during text pooling')
+parser.add_argument('--exp_c', action='store_true', help='Add positive prompt guidance on all-foreground videos')
+parser.add_argument('--exp_d', action='store_true', help='Use signed fusion for training and evaluation')
 
 args = get_and_save_args(parser)
 
@@ -201,6 +207,9 @@ def main():
         manifold_align_flag=cfg.manifold_align_flag,
         manifold_token_num=args.manifold_token_num,
         use_cluster_module=not args.disable_cluster_module,
+        fix_prompt_axis=args.exp_a,
+        mask_prompt_padding=args.exp_b,
+        guide_full_fg=args.exp_c,
     )
     mainModel.to(device)
 
@@ -400,10 +409,7 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         drop_thresh = 0.1
         valid_mask = ((w_v >= drop_thresh) & (w_a >= drop_thresh)).float() # [B, 1, 1]
 
-        sim_v_pos = F.relu(simm_vt)
-        sim_a_pos = F.relu(simm_at)
-
-        pred_logits = torch.sqrt(F.relu(simm_at * simm_vt))
+        pred_logits = fuse_similarities(simm_at, simm_vt, signed=args.exp_d)
 
 
         pred_logits = pred_logits * valid_mask
@@ -465,6 +471,10 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
             loss_a_pull = (1 - sim_a_pos) * valid_contrastive_mask
 
             guide_loss = ((loss_v + loss_v_pull).sum() + (loss_a + loss_a_pull).sum()) / num_valid
+            if args.exp_c:
+                guide_loss = guide_loss + 0.25 * full_foreground_pull(
+                    embeddings['full_fg_prompts'], category_labels, fg_mask, bg_id, v_fg_avg, a_fg_avg
+                )
             loss = loss + 0.1071 * guide_loss
 
         loss_cl_v = torch.tensor(0.0).cuda()
@@ -593,10 +603,7 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
         drop_thresh = 0.1
         valid_mask = ((w_v >= drop_thresh) & (w_a >= drop_thresh)).float()
 
-        sim_v_pos = F.relu(simm_vt)
-        sim_a_pos = F.relu(simm_at)
-
-        pred_logits = torch.sqrt(F.relu(simm_at * simm_vt))
+        pred_logits = fuse_similarities(simm_at, simm_vt, signed=args.exp_d)
 
         pred_logits = pred_logits * valid_mask
 
