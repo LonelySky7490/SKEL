@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn.functional as F
+from utils.parallel import denominator
 
 
 def project_prompts(tokens, count, projector, *, fix_axis=False, full_fg=False):
@@ -38,7 +39,7 @@ def full_foreground_pull(prompts, labels, fg_mask, bg_id, visual_avg, audio_avg)
     visual = F.cosine_similarity(selected[:, 0], visual_avg.detach(), dim=-1)
     audio = F.cosine_similarity(selected[:, 1], audio_avg.detach(), dim=-1)
     pull = (1 - visual) + (1 - audio)
-    return (pull * keep).sum() / keep.sum().clamp_min(1)
+    return (pull * keep).sum() / denominator(keep.sum(), eps=0)
 
 
 def fuse_similarities(audio, vision, signed=False):

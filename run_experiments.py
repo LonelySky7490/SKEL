@@ -34,7 +34,9 @@ def parse_args():
                         help="default: AT AH ATH AC. T = temporal distance, H = two hardest seconds")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=54321)
-    parser.add_argument("--batch-size", type=int, default=32, help="training batch size")
+    parser.add_argument("--gpus", type=int, choices=(1, 2), default=1,
+                        help="GPUs per experiment, selected via CUDA_VISIBLE_DEVICES")
+    parser.add_argument("--batch-size", type=int, default=32, help="global training batch size")
     parser.add_argument("--data-dir", default=os.getenv("SKEL_DATA_DIR", "ovave_dataset_preprocessed"))
     original = Path("/home/liuchi/OV-AVEL/checkpoint/imagebind_huge.pth")
     default_weights = original if original.is_file() else Path(".checkpoints/imagebind_huge.pth")
@@ -48,13 +50,25 @@ def parse_args():
         parser.error("Duplicate experiment in queue")
     if min(args.epochs, args.batch_size) < 1 or not 0 <= args.seed < 2**32:
         parser.error("epochs and batch-size must be positive, seed must be in [0, 2**32)")
+    if args.batch_size % args.gpus:
+        parser.error("--batch-size must be divisible by --gpus")
     return args
+
+
+def launcher(gpus):
+    cmd = [sys.executable, "-u"]
+    if gpus > 1:
+        # PyTorch 2.0.1 --standalone uses a fixed port and may advertise an
+        # unresolvable host name. Keep both processes on loopback with a free port.
+        cmd += ["-m", "torch.distributed.run", f"--nproc_per_node={gpus}",
+                "--rdzv-backend=c10d", "--rdzv-endpoint=127.0.0.1:0", "--local-addr=127.0.0.1"]
+    return cmd
 
 
 def build_command(group, directory, args):
     flags = [] if group == "BASE" else ["--exp_" + letter.lower() for letter in group]
-    return [
-        sys.executable, "-u", "train.py", "--lr", "2e-5", "--seed", str(args.seed),
+    return launcher(args.gpus) + [
+        "train.py", "--lr", "2e-5", "--seed", str(args.seed),
         "--model", "fine_tune_baseline_v1_train_fully",
         "--snapshot_pref", str(directory) + os.sep,
         "--result_file", str(directory / "result.json"),
@@ -66,7 +80,7 @@ def build_command(group, directory, args):
     ] + flags
 
 
-def check_environment(data, weights, env):
+def check_environment(data, weights, env, gpus):
     missing = [str(data / split / mode) for split in ("train", "test")
                for mode in ("audio", "video") if not (data / split / mode).is_dir()]
     if not weights.is_file() or weights.stat().st_size == 0:
@@ -77,8 +91,8 @@ def check_environment(data, weights, env):
     # Import the actual training dependencies in a separate process before queuing work.
     subprocess.run([sys.executable, "train.py", "--help"], cwd=ROOT, env=env,
                    stdout=subprocess.DEVNULL, check=True)
-    subprocess.run([sys.executable, "-c",
-                    "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 'CUDA unavailable')"],
+    # Exercise a real NCCL collective before queuing hours of two-GPU work.
+    subprocess.run(launcher(gpus) + ["-m", "utils.parallel", str(gpus)],
                    cwd=ROOT, env=env, check=True)
 
 
@@ -131,16 +145,20 @@ def main():
     output = Path(args.output).expanduser().resolve() / ("ABCD_" + stamp)
     commands = {g: build_command(g, output / g, args) for g in args.groups}
     print(f"Data: {data}\nWeights: {weights}\nQueue: {' -> '.join(args.groups)}")
+    print(f"GPUs per experiment: {args.gpus}, global batch: {args.batch_size}, "
+          f"per GPU: {args.batch_size // args.gpus}")
     if args.dry_run:
         for group, cmd in commands.items():
             print(f"[{group}] {shlex.join(cmd)}")
         return 0
-    check_environment(data, weights, env)
+    check_environment(data, weights, env, args.gpus)
     if args.check:
         print("Training imports, CUDA availability, input directories and weight path checked.")
         return 0
     output.mkdir(parents=True, exist_ok=False)
     plan = {"data": str(data), "weights": str(weights), "commands": commands,
+            "gpus": args.gpus, "global_batch_size": args.batch_size,
+            "per_gpu_batch_size": args.batch_size // args.gpus,
             "CUDA_VISIBLE_DEVICES": env.get("CUDA_VISIBLE_DEVICES")}
     (output / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
     print(f"Results: {output}")
