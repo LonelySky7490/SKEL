@@ -1,16 +1,13 @@
 import os
-import argparse
-import logging
 import time
 import random
 import json
 from tqdm import tqdm
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.parallel import DistributedDataParallel
 from torch.nn.utils import clip_grad_norm_ 
+from torch.utils.data import DataLoader
 from tensorboardX import SummaryWriter
 from torch.optim.lr_scheduler import StepLR, MultiStepLR
 from sklearn.cluster import KMeans
@@ -19,7 +16,6 @@ from utils.visualizer import check_space_distribution
 import numpy as np
 from configs.opts import parser
 from utils import AverageMeter, Prepare_logger, get_and_save_args
-from utils import parallel
 from utils.eval_metrics import segment_level, event_level
 from utils.epoch_report import save_epoch_report
 
@@ -48,7 +44,23 @@ parser.add_argument('--exp_c', action='store_true', help='Add positive prompt gu
 parser.add_argument('--exp_d', action='store_true', help='Use signed fusion for training and evaluation')
 parser.add_argument('--exp_t', action='store_true', help='Enable the temporal distance bias in self-attention')
 parser.add_argument('--exp_h', action='store_true', help='Upweight the two hardest seconds of constant-label clips')
-parser.add_argument('--local-rank', '--local_rank', type=int, help=argparse.SUPPRESS)
+
+args = get_and_save_args(parser)
+
+SEED = args.seed
+random.seed(SEED)
+np.random.seed(seed=SEED)
+torch.manual_seed(seed=SEED)
+torch.cuda.manual_seed_all(seed=SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+
+if not os.path.exists(args.snapshot_pref):
+    os.makedirs(args.snapshot_pref, exist_ok=True)
+if os.path.isfile(args.resume):
+    args.snapshot_pref = os.path.dirname(args.resume)
+
+logger = Prepare_logger(args, eval=args.evaluate)
 
 if cfg.SA.SA_ATTN_FLAG:
     if cfg.SA.SA_ATTN_TYPE == 'bothFirst':
@@ -82,37 +94,16 @@ else:
     visual_layer_ids = []
     sattn_type = 'none'
 
+logger.info(f"==> Spatial Attention Mode: {sattn_type}")
+logger.info(f"==> Spatial Attention audio_layer_ids: {audio_layer_ids}")
+logger.info(f"==> Spatial Attention visual_layer_ids: {visual_layer_ids}")
 
-def setup_run(options):
-    """Initialize only training processes. DataLoader workers may import this module."""
-    global args, SEED, PRIMARY, logger
-    args = options
-    SEED = args.seed
-    random.seed(SEED)
-    np.random.seed(seed=SEED)
-    torch.manual_seed(seed=SEED)
-    torch.cuda.manual_seed_all(seed=SEED)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-
-    if not os.path.exists(args.snapshot_pref):
-        os.makedirs(args.snapshot_pref, exist_ok=True)
-    if os.path.isfile(args.resume):
-        args.snapshot_pref = os.path.dirname(args.resume)
-
-    PRIMARY = parallel.rank() == 0
-    logger = Prepare_logger(args, eval=args.evaluate) if PRIMARY else logging.getLogger("skel.worker")
-
-    logger.info(f"==> Spatial Attention Mode: {sattn_type}")
-    logger.info(f"==> Spatial Attention audio_layer_ids: {audio_layer_ids}")
-    logger.info(f"==> Spatial Attention visual_layer_ids: {visual_layer_ids}")
-
-    if not args.evaluate:
-        logger.info(f'\nCreating folder: {args.snapshot_pref}')
-        logger.info('\nRuntime args\n\n{}\n'.format(json.dumps(vars(args), indent=4)))
-    else:
-        logger.info(f'\nLog file will be save in {args.snapshot_pref}/Eval_{args.test_data_type}.log.')
-        logger.info('\nRuntime args\n\n{}\n'.format(json.dumps(vars(args), indent=4)))
+if not args.evaluate:
+    logger.info(f'\nCreating folder: {args.snapshot_pref}')
+    logger.info('\nRuntime args\n\n{}\n'.format(json.dumps(vars(args), indent=4)))
+else:
+    logger.info(f'\nLog file will be save in {args.snapshot_pref}/Eval_{args.test_data_type}.log.')
+    logger.info('\nRuntime args\n\n{}\n'.format(json.dumps(vars(args), indent=4)))
 
 
 class CenterLoss(nn.Module):
@@ -144,14 +135,16 @@ def run_text_clustering(model, train_dataloader, n_clusters=20):
         print("[Warning] Could not find class names in dataset. Will show IDs only.")
 
     model.eval()
-    if parallel.world_size() > 1:
-        # Every video uses the same complete class vocabulary. Do not advance
-        # only rank zero's training sampler/RNG to read a redundant video batch.
-        text_inputs = dataset.text_inputs.cuda()
-    else:
-        text_inputs = next(iter(train_dataloader))[2][0].cuda()
-    with torch.no_grad():
-        text_feats_norm = model({ModalityType.TEXT: text_inputs})['text']
+    text_feats_norm = None
+    for _, _, text, _, _, _, _ in train_dataloader:
+        text_inputs = text[0].cuda()
+        inputs = {ModalityType.TEXT: text_inputs}
+        with torch.no_grad():
+            outputs = model(inputs)
+            text_feats_norm = outputs['text']
+        break
+
+    if text_feats_norm is None: return None, None
 
     feats_np = text_feats_norm.cpu().numpy()
     real_k = min(n_clusters, len(feats_np))
@@ -185,30 +178,15 @@ def run_text_clustering(model, train_dataloader, n_clusters=20):
     return current_cluster_bank, current_index_to_cluster
 
 
-def shared_clusters(model, loader):
-    if args.disable_cluster_module:
-        return None, None
-    values = [None, None]
-    if PRIMARY:
-        values = list(run_text_clustering(model, loader, n_clusters=args.num_clusters))
-    if parallel.world_size() > 1:
-        dist.broadcast_object_list(values, src=0)
-    return values
+def main():
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
-
-def main(device, options):
-    setup_run(options)
-    size = parallel.world_size()
-    logger.info(f"GPUs: {size}, global train batch: {args.train_batch_size}, "
-                f"per GPU: {args.train_batch_size // size}, seed: {SEED}")
-    train_dataloader = parallel.make_loader(OVAVE_Dataset(split='train', debug=args.debug),
-                                            args.train_batch_size, training=True, seed=SEED)
-    val_dataloader = parallel.make_loader(
-        OVAVE_Dataset(split='val', test_data_type=args.val_data_type, debug=args.debug),
-        args.val_batch_size, training=False, seed=SEED)
-    test_dataloader = parallel.make_loader(
-        OVAVE_Dataset(split='test', test_data_type=args.test_data_type, debug=args.debug),
-        args.test_batch_size, training=False, seed=SEED)
+    train_dataloader = DataLoader(OVAVE_Dataset(split='train', debug=args.debug), batch_size=args.train_batch_size,
+                                  shuffle=True, num_workers=8, pin_memory=True)
+    val_dataloader = DataLoader(OVAVE_Dataset(split='val', test_data_type=args.val_data_type, debug=args.debug),
+                                batch_size=args.val_batch_size, shuffle=False, num_workers=8, pin_memory=True)
+    test_dataloader = DataLoader(OVAVE_Dataset(split='test', test_data_type=args.test_data_type, debug=args.debug),
+                                 batch_size=args.test_batch_size, shuffle=False, num_workers=8, pin_memory=True)
 
     mainModel = imagebind_model_fully.imagebind_huge(
         pretrained=True,
@@ -249,16 +227,16 @@ def main(device, options):
             params.requires_grad = True
         elif 'cluster_proj' in name or 'cross_attn' in name or 'norm_video' in name \
                 or 'audio_cluster_proj' in name or 'audio_cross_attn' in name or 'norm_audio' in name:
-            if PRIMARY: print(f"Unfreezing Clustering Layer: {name}")
+            print(f"Unfreezing Clustering Layer: {name}")
             params.requires_grad = True
         elif 'alpha_' in name or 'beta_' in name:
-            if PRIMARY: print(f"Unfreezing Calibration Params: {name}")
+            print(f"Unfreezing Calibration Params: {name}")
             params.requires_grad = False
         else:
             params.requires_grad = False
 
     for name, params in mainModel.named_parameters():
-        if PRIMARY and params.requires_grad: print(name)
+        if params.requires_grad: print(name)
 
     optimizer = torch.optim.Adam(filter(lambda p: p.requires_grad, mainModel.parameters()), lr=args.lr)
     scheduler = MultiStepLR(optimizer, milestones=[10, 20, 30], gamma=0.75)
@@ -269,7 +247,7 @@ def main(device, options):
 
     if os.path.isfile(args.resume):
         logger.info(f"\nLoading Checkpoint: {args.resume}\n")
-        mainModel.load_state_dict(torch.load(args.resume, map_location="cpu"))
+        mainModel.load_state_dict(torch.load(args.resume))
     elif args.resume != "" and (not os.path.isfile(args.resume)):
         logger.info(f"\nCheckpoint {args.resume} not found. Starting from scratch.\n")
         raise FileNotFoundError
@@ -281,32 +259,23 @@ def main(device, options):
 
     if args.evaluate:
         logger.info(f"\nStart testing..")
-        shared_clusters(mainModel, train_dataloader)
+        if args.disable_cluster_module:
+            latest_cluster_bank = None
+            latest_index_to_cluster = None
+        else:
+            latest_cluster_bank, latest_index_to_cluster = run_text_clustering(mainModel, train_dataloader,
+                                                                               n_clusters=args.num_clusters)
         validate_epoch(mainModel, test_dataloader, criterion, criterion_event, epoch=0, eval_only=True)
 
         return
 
-    training_model = mainModel
-    if size > 1:
-        # The first epoch has no centers. Other inactive branches include XA
-        # and, for AH/AC, the temporal distance parameters.
-        training_model = DistributedDataParallel(
-            mainModel, device_ids=[device.index] if device.type == "cuda" else None,
-            find_unused_parameters=True)
-        # Initialization and the sampler share SEED. Give GPU dropout distinct streams.
-        torch.cuda.manual_seed(SEED + parallel.rank())
-
     best_accuracy = 0
     for epoch in range(args.n_epoch):
-        if size > 1:
-            train_dataloader.sampler.set_epoch(epoch)
-        loss = train_epoch(training_model, train_dataloader, criterion, criterion_event, criterion_center,
+        loss = train_epoch(mainModel, train_dataloader, criterion, criterion_event, criterion_center,
                            optimizer, epoch, latest_cluster_bank, latest_index_to_cluster)
 
-        evaluate = (epoch % args.eval_freq == 0) or (epoch == args.n_epoch - 1)
-        if evaluate:
+        if ((epoch) % args.eval_freq == 0) or (epoch == args.n_epoch - 1):
             acc = validate_epoch(mainModel, test_dataloader, criterion, criterion_event, epoch)
-        if evaluate and PRIMARY:
             if acc > best_accuracy:
                 best_accuracy = acc
                 logger.info(f'best average result at epoch-{epoch}: {best_accuracy:.4f}')
@@ -318,11 +287,16 @@ def main(device, options):
                 save_checkpoint(mainModel.state_dict(), top1=acc, task='FullySupervised', epoch=epoch + 1,
                                 seed=SEED)
 
-        latest_cluster_bank, latest_index_to_cluster = shared_clusters(mainModel, train_dataloader)
+        if args.disable_cluster_module:
+            latest_cluster_bank = None
+            latest_index_to_cluster = None
+        else:
+            latest_cluster_bank, latest_index_to_cluster = run_text_clustering(mainModel, train_dataloader,
+                                                                               n_clusters=args.num_clusters)
 
         scheduler.step()
 
-    if PRIMARY and args.result_file:
+    if args.result_file:
         os.makedirs(os.path.dirname(args.result_file), exist_ok=True)
         with open(args.result_file, 'w') as f:
             json.dump({'best_metric': best_accuracy}, f)
@@ -341,10 +315,10 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
     end_time = time.time()
 
     model.train()
-    size, rank = parallel.world_size(), parallel.rank()
+
 
     has_bank = (cluster_bank is not None)
-    if has_bank and PRIMARY: print(f"  [Train] Injecting Centers with Dropout {args.center_dropout}...")
+    if has_bank: print(f"  [Train] Injecting Centers with Dropout {args.center_dropout}...")
 
     for n_iter, batch_data in enumerate(train_dataloader):
         optimizer.zero_grad(set_to_none=True)
@@ -372,9 +346,8 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
             guide_centers_a = torch.zeros(bs, seq_len, feat_dim).cuda()
             bg_id = cfg.TRAIN_BG_CLASS_ID
 
-            # Both CPU generators start identically. Slice masks in sampler order.
-            keep_center_mask_v = (torch.rand(bs * size)[rank::size] > args.center_dropout).cuda()
-            keep_center_mask_a = (torch.rand(bs * size)[rank::size] > args.center_dropout).cuda()
+            keep_center_mask_v = (torch.rand(bs) > args.center_dropout).cuda()
+            keep_center_mask_a = (torch.rand(bs) > args.center_dropout).cuda()
 
             gt_centers_tensor_v = torch.zeros(bs, seq_len, feat_dim).cuda()
             gt_centers_tensor_a = torch.zeros(bs, seq_len, feat_dim).cuda()
@@ -449,15 +422,7 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         pred_logits = (pred_logits - x_min) / (x_max - x_min + 1e-8) * valid_mask
 
 
-        invalid = pred_logits.isnan().any()
-        if size > 1:
-            # A rank cannot unilaterally skip a DDP backward.
-            invalid = invalid.int()  # PyTorch 2.0.1 Gloo does not reduce bool tensors.
-            dist.all_reduce(invalid, op=dist.ReduceOp.MAX)
-            if invalid:
-                raise FloatingPointError(f"NaN in distributed logits at epoch {epoch}, batch {n_iter}")
-        elif invalid:
-            continue
+        if torch.sum(pred_logits.isnan()) > 0: continue
 
         if args.exp_h:
             loss = hard_two_cross_entropy(pred_logits, full_labels)
@@ -506,7 +471,7 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
 
             loss_v = loss_v * valid_contrastive_mask
             loss_a = loss_a * valid_contrastive_mask
-            num_valid = parallel.denominator(valid_contrastive_mask.sum())
+            num_valid = valid_contrastive_mask.sum() + 1e-8
 
             loss_v_pull = (1 - sim_v_pos) * valid_contrastive_mask
             loss_a_pull = (1 - sim_a_pos) * valid_contrastive_mask
@@ -521,16 +486,13 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         loss_cl_v = torch.tensor(0.0).cuda()
         loss_cl_a = torch.tensor(0.0).cuda()
 
-        # Both modalities use the same foreground seconds. Even an all-background
-        # local batch must participate in the global count.
-        center_count = parallel.denominator(valid_cl_mask_v.sum()) if has_bank else None
         if has_bank and (valid_cl_mask_v.sum() > 0) and ('video_features_for_cl' in embeddings):
             projector_v = model.cluster_proj if hasattr(model, 'cluster_proj') else model.module.cluster_proj
             gt_proj_centers_v = projector_v(gt_centers_tensor_v)
             gt_proj_centers_v = F.normalize(gt_proj_centers_v, dim=-1)
             vid_feats = embeddings['video_features_for_cl']
             diff_v = (vid_feats - gt_proj_centers_v).pow(2).sum(dim=-1)
-            loss_cl_v = 0.5 * (diff_v * valid_cl_mask_v).sum() / center_count
+            loss_cl_v = 0.5 * (diff_v * valid_cl_mask_v).sum() / (valid_cl_mask_v.sum() + 1e-8)
 
         if has_bank and (valid_cl_mask_a.sum() > 0) and ('audio_features_for_cl' in embeddings):
             projector_a = model.audio_cluster_proj if hasattr(model,
@@ -539,7 +501,7 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
             gt_proj_centers_a = F.normalize(gt_proj_centers_a, dim=-1)
             aud_feats = embeddings['audio_features_for_cl']
             diff_a = (aud_feats - gt_proj_centers_a).pow(2).sum(dim=-1)
-            loss_cl_a = 0.5 * (diff_a * valid_cl_mask_a).sum() / center_count
+            loss_cl_a = 0.5 * (diff_a * valid_cl_mask_a).sum() / (valid_cl_mask_a.sum() + 1e-8)
 
         loss_cl = loss_cl_v + loss_cl_a
         loss = loss + 0.3318 * loss_cl
@@ -557,19 +519,13 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
 
         if args.test_strategy_type == 'v1':
             acc = compute_accuracy_supervised_v1(pred_logits, full_labels, bg_flag=cfg.TRAIN_BG_CLASS_ID)
+            train_acc.update(acc.item(), bs * 10)
             seg_f, eve_f = compute_seg_eve_fscores_v1(pred_logits, avc_labels, category_labels,
                                                       bg_flag=cfg.TRAIN_BG_CLASS_ID)
-            if size > 1:
-                stats = torch.stack([loss.detach(), loss_cl_v.detach(), loss_cl_a.detach(),
-                                     acc, acc.new_tensor(seg_f), acc.new_tensor(eve_f)])
-                dist.all_reduce(stats)
-                loss, loss_cl_v, loss_cl_a, acc, seg_f, eve_f = (stats / size).cpu()
-                seg_f, eve_f = seg_f.item(), eve_f.item()
-            train_acc.update(acc.item(), bs * size * 10)
             train_seg_fscore.update(seg_f, n=1)
             train_eve_fscore.update(eve_f, n=1)
 
-        losses.update(loss.item(), bs * size * 10)
+        losses.update(loss.item(), bs * 10)
         batch_time.update(time.time() - end_time)
         end_time = time.time()
 
@@ -596,10 +552,7 @@ def compute_cross_modal_similarity(tensor_a, tensor_t):
 
 @torch.no_grad()
 def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eval_only=False):
-    report_batches = [] if PRIMARY and args.result_file and not eval_only else None
-    distributed = parallel.world_size() > 1
-    if distributed and report_batches is not None:
-        ordered_ids = np.asarray(val_dataloader.dataset.split_meta_df["vid_name"], dtype=str)
+    report_batches = [] if args.result_file and not eval_only else None
     batch_time = AverageMeter()
     losses = AverageMeter()
     accuracy = AverageMeter()
@@ -666,20 +619,6 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
         pred_logits = (pred_logits - x_min) / (x_max - x_min + 1e-8) * valid_mask
 
 
-        if distributed:
-            # Recover the single-GPU batches before computing the original F1
-            # means, including the short final batch. Only rank 0 writes files.
-            start = n_iter * args.test_batch_size
-            remaining = len(val_dataloader.dataset) - start
-            pred_logits, full_labels, avc_labels, category_labels = (
-                parallel.gather_batch(t, remaining)
-                for t in (pred_logits, full_labels, avc_labels, category_labels))
-            if not PRIMARY:
-                continue
-            bs = pred_logits.size(0)
-            if report_batches is not None:
-                vid_name = ordered_ids[start:start + bs]
-
         if args.test_strategy_type == 'v1':
             loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
             acc = compute_accuracy_supervised_v1(pred_logits, full_labels, bg_flag=cfg.TOTAL_BG_CLASS_ID)
@@ -708,8 +647,6 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
             )
 
 
-    if not PRIMARY:
-        return None
     logger.info(
         f"\tEvaluation results (acc): {accuracy.avg:.4f}\t (Segment-level F1score): {seg_fscore.avg:.4f}\t (Event-level F1score): {eve_fscore.avg:.4f}"
     )
@@ -780,13 +717,11 @@ def save_checkpoint(state_dict, top1, task, epoch, seed):
 
 
 if __name__ == '__main__':
-    options = get_and_save_args(parser)
+    cur = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time()))
+    print(f'current time: {cur}')
     start = time.time()
-    try:
-        main(parallel.initialize(), options)
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
-    if PRIMARY:
-        print(f'duration time {(time.time() - start) / 60} mins.')
-        print(f'current time: {time.strftime("%Y-%m-%d %H:%M:%S")}')
+    main()
+    end = time.time()
+    print(f'duration time {(end - start) / 60} mins.')
+    cur = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time()))
+    print(f'current time: {cur}')

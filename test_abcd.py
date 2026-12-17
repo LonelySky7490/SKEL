@@ -174,7 +174,7 @@ class Diagnostics(unittest.TestCase):
 
 class Queue(unittest.TestCase):
     def test_flags(self):
-        opts = argparse.Namespace(seed=54321, epochs=5, batch_size=32, gpus=1)
+        opts = argparse.Namespace(seed=54321, epochs=5, batch_size=32)
         for name in ("BASE", "A", "B", "C", "D", "AC", "ABCD", "AT", "AH", "ATH"):
             cmd = runner.build_command(name, Path("with space"), opts)
             flags = [x for x in cmd if x.startswith("--exp_")]

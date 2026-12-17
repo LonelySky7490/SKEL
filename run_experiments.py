@@ -1,5 +1,6 @@
-"""Run SKEL ablations sequentially, each in a fresh training process."""
+"""Run independent SKEL experiments, one single-GPU process per available slot."""
 import argparse
+from collections import deque
 import csv
 import datetime
 import json
@@ -8,15 +9,17 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import time
 
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_GROUPS = ("AT", "AH", "ATH", "AC")
 METRICS = ("acc_pct", "seg_f1_pct", "event_f1_pct")
 FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
-          *METRICS, "checkpoint", "log")
+          *METRICS, "checkpoint", "log", "gpu")
 
 
 def group_name(text):
@@ -35,8 +38,8 @@ def parse_args():
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=54321)
     parser.add_argument("--gpus", type=int, choices=(1, 2), default=1,
-                        help="GPUs per experiment, selected via CUDA_VISIBLE_DEVICES")
-    parser.add_argument("--batch-size", type=int, default=32, help="global training batch size")
+                        help="maximum simultaneous experiments, each on its own GPU")
+    parser.add_argument("--batch-size", type=int, default=32, help="batch size per experiment")
     parser.add_argument("--data-dir", default=os.getenv("SKEL_DATA_DIR", "ovave_dataset_preprocessed"))
     original = Path("/home/liuchi/OV-AVEL/checkpoint/imagebind_huge.pth")
     default_weights = original if original.is_file() else Path(".checkpoints/imagebind_huge.pth")
@@ -50,25 +53,25 @@ def parse_args():
         parser.error("Duplicate experiment in queue")
     if min(args.epochs, args.batch_size) < 1 or not 0 <= args.seed < 2**32:
         parser.error("epochs and batch-size must be positive, seed must be in [0, 2**32)")
-    if args.batch_size % args.gpus:
-        parser.error("--batch-size must be divisible by --gpus")
     return args
 
 
-def launcher(gpus):
-    cmd = [sys.executable, "-u"]
-    if gpus > 1:
-        # PyTorch 2.0.1 --standalone uses a fixed port and may advertise an
-        # unresolvable host name. Keep both processes on loopback with a free port.
-        cmd += ["-m", "torch.distributed.run", f"--nproc_per_node={gpus}",
-                "--rdzv-backend=c10d", "--rdzv-endpoint=127.0.0.1:0", "--local-addr=127.0.0.1"]
-    return cmd
+def select_devices(visible, count):
+    """Preserve the scheduler's CUDA device IDs and ordering, including UUIDs."""
+    if visible is None:
+        return [str(i) for i in range(count)]
+    devices = [item.strip() for item in visible.split(",")][:count]
+    if len(devices) < count or any(item in ("", "-1") for item in devices):
+        raise SystemExit(f"Need {count} visible GPU(s). Check CUDA_VISIBLE_DEVICES={visible!r}.")
+    if len(set(devices)) != count:
+        raise SystemExit("CUDA_VISIBLE_DEVICES must name distinct GPUs.")
+    return devices
 
 
 def build_command(group, directory, args):
     flags = [] if group == "BASE" else ["--exp_" + letter.lower() for letter in group]
-    return launcher(args.gpus) + [
-        "train.py", "--lr", "2e-5", "--seed", str(args.seed),
+    return [
+        sys.executable, "-u", "train.py", "--lr", "2e-5", "--seed", str(args.seed),
         "--model", "fine_tune_baseline_v1_train_fully",
         "--snapshot_pref", str(directory) + os.sep,
         "--result_file", str(directory / "result.json"),
@@ -80,7 +83,7 @@ def build_command(group, directory, args):
     ] + flags
 
 
-def check_environment(data, weights, env, gpus):
+def check_environment(data, weights, env, devices):
     missing = [str(data / split / mode) for split in ("train", "test")
                for mode in ("audio", "video") if not (data / split / mode).is_dir()]
     if not weights.is_file() or weights.stat().st_size == 0:
@@ -89,11 +92,20 @@ def check_environment(data, weights, env, gpus):
         raise SystemExit("Missing data or ImageBind weights:\n  " + "\n  ".join(missing)
                          + "\nUse --data-dir and --weights to specify the server paths.")
     # Import the actual training dependencies in a separate process before queuing work.
-    subprocess.run([sys.executable, "train.py", "--help"], cwd=ROOT, env=env,
+    selected = dict(env, CUDA_VISIBLE_DEVICES=",".join(devices))
+    subprocess.run([sys.executable, "train.py", "--help"], cwd=ROOT, env=selected,
                    stdout=subprocess.DEVNULL, check=True)
-    # Exercise a real NCCL collective before queuing hours of two-GPU work.
-    subprocess.run(launcher(gpus) + ["-m", "utils.parallel", str(gpus)],
-                   cwd=ROOT, env=env, check=True)
+    probe = """
+import os, sys, torch
+devices = os.environ['CUDA_VISIBLE_DEVICES'].split(',')
+available = torch.cuda.device_count() if torch.cuda.is_available() else 0
+if available != len(devices):
+    sys.exit(f'Expected {len(devices)} usable GPU(s), found {available}. Check CUDA_VISIBLE_DEVICES.')
+for i, device in enumerate(devices):
+    torch.empty(1, device=f'cuda:{i}')
+    print(f'GPU {device}: {torch.cuda.get_device_name(i)}')
+"""
+    subprocess.run([sys.executable, "-c", probe], cwd=ROOT, env=selected, check=True)
 
 
 def read_metrics(directory):
@@ -120,14 +132,9 @@ def read_metrics(directory):
     return result
 
 
-def run_one(group, directory, cmd, env):
-    directory.mkdir()
-    log = directory / "console.log"
-    row = dict(experiment=group, status="failed", log=str(log))
-    with log.open("w", encoding="utf-8") as stream:
-        code = subprocess.run(cmd, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT,
-                              stdin=subprocess.DEVNULL).returncode
-    row["exit_code"] = code
+def result_row(group, directory, gpu, code):
+    row = dict(experiment=group, status="failed", gpu=gpu, exit_code=code,
+               log=str(directory / "console.log"))
     if code == 0:
         try:
             row.update(read_metrics(directory), status="done")
@@ -136,49 +143,103 @@ def run_one(group, directory, cmd, env):
     return row
 
 
+def save_plan(output, plan):
+    path = output / "plan.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def run_queue(output, plan, env, summary):
+    """Only the parent assigns free GPUs and writes the shared summary."""
+    pending = deque(plan["commands"])
+    running = {}
+    failed = []
+    writer = csv.DictWriter(summary, fieldnames=FIELDS)
+    writer.writeheader()
+    summary.flush()
+    try:
+        while pending or running:
+            for gpu in plan["devices"]:
+                if gpu in running:
+                    group, child = running[gpu]
+                    code = child.poll()
+                    if code is None:
+                        continue
+                    del running[gpu]
+                    row = result_row(group, output / group, gpu, code)
+                    writer.writerow(row)
+                    summary.flush()
+                    print(f"[GPU {gpu}] {group} {row['status']}  "
+                          f"best Avg (%) = {row.get('best_avg_pct', '-')}", flush=True)
+                    if row["status"] != "done":
+                        failed.append(group)
+                if not pending:
+                    continue
+                group = pending.popleft()
+                directory = output / group
+                directory.mkdir()
+                log = directory / "console.log"
+                # Each child sees its assigned device as cuda:0, even for IDs like 3,5.
+                child_env = dict(env, CUDA_VISIBLE_DEVICES=gpu)
+                with log.open("w", encoding="utf-8") as stream:
+                    child = subprocess.Popen(plan["commands"][group], cwd=ROOT, env=child_env,
+                                             stdout=stream, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL)
+                running[gpu] = (group, child)
+                plan["gpu_by_experiment"][group] = gpu
+                save_plan(output, plan)
+                print(f"[GPU {gpu}] {group} pid={child.pid} -> {log}", flush=True)
+            if running:
+                time.sleep(0.2)
+    finally:
+        # Stopping the queue should not leave independent trainers occupying GPUs.
+        for _, child in running.values():
+            child.terminate()
+        for _, child in running.values():
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+    return failed
+
+
 def main():
     args = parse_args()
     data = Path(args.data_dir).expanduser().resolve()
     weights = Path(args.weights).expanduser().resolve()
     env = dict(os.environ, SKEL_DATA_DIR=str(data), SKEL_IMAGEBIND=str(weights))
+    devices = select_devices(env.get("CUDA_VISIBLE_DEVICES"), min(args.gpus, len(args.groups)))
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output = Path(args.output).expanduser().resolve() / ("ABCD_" + stamp)
     commands = {g: build_command(g, output / g, args) for g in args.groups}
     print(f"Data: {data}\nWeights: {weights}\nQueue: {' -> '.join(args.groups)}")
-    print(f"GPUs per experiment: {args.gpus}, global batch: {args.batch_size}, "
-          f"per GPU: {args.batch_size // args.gpus}")
+    print(f"Independent GPU slots: {', '.join(devices)}. Batch per experiment: {args.batch_size}.")
     if args.dry_run:
-        for group, cmd in commands.items():
-            print(f"[{group}] {shlex.join(cmd)}")
+        for i, (group, cmd) in enumerate(commands.items()):
+            slot = (f"GPU {devices[i % len(devices)]}" if i < len(devices) or len(devices) == 1
+                    else "next free GPU")
+            print(f"[{group}, {slot}] {shlex.join(cmd)}")
         return 0
-    check_environment(data, weights, env, args.gpus)
+    check_environment(data, weights, env, devices)
     if args.check:
         print("Training imports, CUDA availability, input directories and weight path checked.")
         return 0
     output.mkdir(parents=True, exist_ok=False)
     plan = {"data": str(data), "weights": str(weights), "commands": commands,
-            "gpus": args.gpus, "global_batch_size": args.batch_size,
-            "per_gpu_batch_size": args.batch_size // args.gpus,
+            "gpus": args.gpus, "devices": devices, "gpu_by_experiment": {},
+            "batch_size_per_experiment": args.batch_size,
             "CUDA_VISIBLE_DEVICES": env.get("CUDA_VISIBLE_DEVICES")}
-    (output / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    save_plan(output, plan)
     print(f"Results: {output}")
-    failed = []
     with (output / "summary.csv").open("w", newline="", encoding="utf-8") as summary:
-        writer = csv.DictWriter(summary, fieldnames=FIELDS)
-        writer.writeheader()
-        summary.flush()
-        for i, (group, cmd) in enumerate(commands.items(), 1):
-            print(f"[{i}/{len(commands)}] {group} -> {output / group / 'console.log'}", flush=True)
-            row = run_one(group, output / group, cmd, env)
-            writer.writerow(row)
-            summary.flush()
-            print(f"[{group}] {row['status']}  best Avg (%) = {row.get('best_avg_pct', '-')}", flush=True)
-            if row["status"] != "done":
-                failed.append(group)
+        failed = run_queue(output, plan, env, summary)
     if failed:
         print("Failed groups: " + " ".join(failed) + ". See each console.log.", file=sys.stderr)
     return int(bool(failed))
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda sig, frame: sys.exit(128 + sig))
     sys.exit(main())

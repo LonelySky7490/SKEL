@@ -681,7 +681,7 @@ def imagebind_huge(pretrained=False, spatial_av_attn_layer_ids=([0], [0]), sattn
         pretrained_path = os.environ.get("SKEL_IMAGEBIND", pretrained_path)
         
         if os.path.exists(pretrained_path):
-            pretrained_state_dicts = torch.load(pretrained_path, map_location="cpu")
+            pretrained_state_dicts = torch.load(pretrained_path)
             state_dict = {k : v for k, v in pretrained_state_dicts.items() if k in imagebind_model_dict.keys()}
             imagebind_model_dict.update(state_dict)
             print(f"==> Load pretrained Imagemodel parameters from {pretrained_path}")
