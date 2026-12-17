@@ -3,9 +3,7 @@ import torch
 import torch.nn as nn
 from torch import FloatTensor
 from torch.nn.parameter import Parameter
-from scipy.spatial.distance import pdist, squareform
 import torch.nn.functional as F
-import numpy as np
 import math
 from copy import deepcopy as dcp
 import pdb
@@ -25,15 +23,11 @@ class DistanceAdj(nn.Module):
         self.b.data.fill_(bias)
 
     def forward(self, batch_size, seq_len, n_heads):
-        arith = np.arange(seq_len).reshape(-1, 1)
-        dist = pdist(arith, metric='cityblock').astype(np.float32)
-        dist = torch.from_numpy(squareform(dist)).cuda()
-        # dist = torch.from_numpy(squareform(dist))
-        # dist = torch.exp(-self.sigma * dist ** 2) # no use
-        dist = torch.exp(-torch.abs(self.w * dist ** 2 - self.b))
-        dist = dist.unsqueeze(0).unsqueeze(0).repeat(batch_size, n_heads, 1, 1)
-
-        return dist
+        # Squared 1-D city-block distance, on the model's device.
+        pos = torch.arange(seq_len, device=self.w.device, dtype=self.w.dtype)
+        dist_sq = (pos[:, None] - pos[None, :]).square()
+        bias = torch.exp(-torch.abs(self.w * dist_sq - self.b))
+        return bias.expand(batch_size, n_heads, -1, -1)
 
 
 

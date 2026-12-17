@@ -17,13 +17,14 @@ import numpy as np
 from configs.opts import parser
 from utils import AverageMeter, Prepare_logger, get_and_save_args
 from utils.eval_metrics import segment_level, event_level
+from utils.epoch_report import save_epoch_report
 
 from imagebind_finetune.models import imagebind_model as imagebind_model_fully
 from imagebind_finetune.models.imagebind_model import ModalityType
 from einops import rearrange, repeat, reduce
 from dataloader import OVAVE_Dataset
 from config import cfg
-from abcd import full_foreground_pull, fuse_similarities
+from abcd import full_foreground_pull, fuse_similarities, hard_two_cross_entropy
 import pdb
 
 parser.add_argument('--num_clusters', type=int, default=20, help='Number of clusters for KMeans')
@@ -41,6 +42,8 @@ parser.add_argument('--exp_a', action='store_true', help='Use the class-aligned 
 parser.add_argument('--exp_b', action='store_true', help='Mask positions after EOT during text pooling')
 parser.add_argument('--exp_c', action='store_true', help='Add positive prompt guidance on all-foreground videos')
 parser.add_argument('--exp_d', action='store_true', help='Use signed fusion for training and evaluation')
+parser.add_argument('--exp_t', action='store_true', help='Enable the temporal distance bias in self-attention')
+parser.add_argument('--exp_h', action='store_true', help='Upweight the two hardest seconds of constant-label clips')
 
 args = get_and_save_args(parser)
 
@@ -197,7 +200,7 @@ def main():
         d_ff=cfg.TA.FF_DIM,
         head_num=cfg.TA.HEAD_NUM,
         dropout=cfg.TA.DROPOUT,
-        use_adj_in_attn=cfg.TA.USE_ADJ_IN_ATTN,
+        use_adj_in_attn=cfg.TA.USE_ADJ_IN_ATTN or args.exp_t,
         gamma=cfg.TA.GAMMA,
         bias=cfg.TA.BIAS,
         use_mask_in_attn=cfg.TA.USE_MASK_IN_ATTN,
@@ -421,7 +424,10 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
 
         if torch.sum(pred_logits.isnan()) > 0: continue
 
-        loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
+        if args.exp_h:
+            loss = hard_two_cross_entropy(pred_logits, full_labels)
+        else:
+            loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
 
         loss = loss + 124.6268 * embeddings.get('aux_loss', torch.tensor(0.0).cuda())
 
@@ -546,6 +552,7 @@ def compute_cross_modal_similarity(tensor_a, tensor_t):
 
 @torch.no_grad()
 def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eval_only=False):
+    report_batches = [] if args.result_file and not eval_only else None
     batch_time = AverageMeter()
     losses = AverageMeter()
     accuracy = AverageMeter()
@@ -616,10 +623,15 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
             loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
             acc = compute_accuracy_supervised_v1(pred_logits, full_labels, bg_flag=cfg.TOTAL_BG_CLASS_ID)
             accuracy.update(acc.item(), bs * 10)
-            seg_f, eve_f = compute_seg_eve_fscores_v1(pred_logits, avc_labels, category_labels,
-                                                      bg_flag=cfg.TOTAL_BG_CLASS_ID)
-            seg_fscore.update(seg_f, n=1)
-            eve_fscore.update(eve_f, n=1)
+            seg, eve = compute_seg_eve_fscores_v1(pred_logits, avc_labels, category_labels,
+                                                  bg_flag=cfg.TOTAL_BG_CLASS_ID, per_video=True)
+            seg_fscore.update(np.mean(seg), n=1)
+            eve_fscore.update(np.mean(eve), n=1)
+            if report_batches is not None:
+                top = pred_logits.topk(2, dim=-1).values
+                report_batches.append((np.asarray(vid_name, dtype=str), pred_logits.argmax(-1).cpu().numpy(),
+                                       full_labels.cpu().numpy(), (top[..., 0] - top[..., 1]).cpu().numpy(),
+                                       seg, eve))
 
         batch_time.update(time.time() - end_time)
         end_time = time.time()
@@ -638,6 +650,10 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
     logger.info(
         f"\tEvaluation results (acc): {accuracy.avg:.4f}\t (Segment-level F1score): {seg_fscore.avg:.4f}\t (Event-level F1score): {eve_fscore.avg:.4f}"
     )
+    if report_batches:
+        save_epoch_report(args.snapshot_pref, epoch + 1, report_batches,
+                          val_dataloader.dataset.split_meta_df, cfg.TOTAL_BG_CLASS_ID,
+                          (accuracy.avg, seg_fscore.avg, eve_fscore.avg))
     return (accuracy.avg + seg_fscore.avg + eve_fscore.avg) / 3
 
 
@@ -651,7 +667,8 @@ def compute_accuracy_supervised_v1(pred_logits, full_labels, bg_flag):
     return acc
 
 
-def compute_seg_eve_fscores_v1(pred_logits, avc_labels, category_labels, bg_flag=cfg.TOTAL_BG_CLASS_ID):
+def compute_seg_eve_fscores_v1(pred_logits, avc_labels, category_labels, bg_flag=cfg.TOTAL_BG_CLASS_ID,
+                              per_video=False):
     def obtain_pred_mat(pred_logits, bg_flag):
         pred_logits = pred_logits.permute(0, 2, 1)
         pred_mat = torch.zeros_like(pred_logits).cuda()
@@ -686,6 +703,8 @@ def compute_seg_eve_fscores_v1(pred_logits, avc_labels, category_labels, bg_flag
         seg_fscore[i] = seg_f
         eve_f = event_level(pred[i], targets[i])
         eve_fscore[i] = eve_f
+    if per_video:
+        return seg_fscore, eve_fscore
     return np.mean(seg_fscore), np.mean(eve_fscore)
 
 

@@ -13,7 +13,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_GROUPS = ("A", "B", "C", "D")
+DEFAULT_GROUPS = ("AT", "AH", "ATH", "AC")
 METRICS = ("acc_pct", "seg_f1_pct", "event_f1_pct")
 FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
           *METRICS, "checkpoint", "log")
@@ -21,17 +21,17 @@ FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
 
 def group_name(text):
     name = text.upper()
-    if name == "BASE":
+    if name == "BASE" or name in DEFAULT_GROUPS:
         return name
     if not name or len(set(name)) != len(name) or set(name) - set("ABCD"):
-        raise argparse.ArgumentTypeError("Use A, B, C, D, BASE or a combination such as AC")
+        raise argparse.ArgumentTypeError("Use AT, AH, ATH, AC, BASE or a first-round ABCD combination")
     return "".join(sorted(name))
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("groups", nargs="*", type=group_name, default=list(DEFAULT_GROUPS),
-                        help="default: A B C D (four separate runs); ABCD is one combined run")
+                        help="default: AT AH ATH AC. T = temporal distance, H = two hardest seconds")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=54321)
     parser.add_argument("--batch-size", type=int, default=32, help="training batch size")

@@ -1,71 +1,74 @@
-# SKEL 6.3astra · A/B/C/D 训练
+# SKEL 6.3astra · 第二轮训练
 
-在已能运行原版 SKEL 的 Linux CUDA 环境中，进入本目录后执行 **`bash run_abcd.sh`**。默认依次完成 **A → B → C → D** 四次独立训练。每组只开一个开关，启动新的 Python 进程，从同一份 ImageBind 权重初始化。原来的 `bash run.sh` 仍是原版单次训练入口。
+在已经能运行第一轮实验的 CUDA 环境中，进入项目目录，执行 **`bash run_abcd.sh`**。默认按 **AT → AH → ATH → AC** 依次独立训练，每次都从同一份 ImageBind Huge 权重初始化。程序不会用上一组的检查点继续训练。
 
-## 服务器启动
+## 四组实验
 
-压缩包包含训练代码、标注和 BPE 词表。复用服务器上的原版环境、音视频数据与 ImageBind Huge 权重。依赖版本见 [pip-requirements.txt](pip-requirements.txt)。默认数据目录为 `./ovave_dataset_preprocessed`。权重按原版顺序查找 `/home/liuchi/OV-AVEL/checkpoint/imagebind_huge.pth`、`./.checkpoints/imagebind_huge.pth`。
+| 顺序 | 单独运行 | 开关 | 与 A 相比的变化 |
+|---|---|---|---|
+| 1 | `bash run_abcd.sh AT` | `--exp_a --exp_t` | 在音频和视觉自注意力中加入时间距离偏置 |
+| 2 | `bash run_abcd.sh AH` | `--exp_a --exp_h` | 全程标签一致的视频加权最难的两秒 |
+| 3 | `bash run_abcd.sh ATH` | `--exp_a --exp_t --exp_h` | 同时启用上述两项 |
+| 4 | `bash run_abcd.sh AC` | `--exp_a --exp_c` | 全前景视频参与提示词引导，沿用 0.25 系数 |
+
+- **A** 沿用[第一轮的提示词索引修正](abcd.py#L7)。四组都开启 A，均使用原融合方式，B 和 D 默认关闭。
+- **T** 启用[原时序层的距离偏置](layers/temporal_av_attn_layer.py#L11)，初始值 `gamma=0.6`、`bias=0.2`，仍然可学习。局部掩码保持关闭。训练与评测使用同样的时序计算。单独加载权重评测时也要给 AT、ATH 传入 `--exp_t`。
+- **H** 仅改[训练分类损失](abcd.py#L51)。对全前景和全背景视频，按“最强错误类得分减真类得分”取最大的两秒，计算 `0.85 × 十秒平均交叉熵 + 0.15 × 两秒平均交叉熵`。有前景也有背景的视频保留十秒平均交叉熵。评测不使用标签加权。
+- **C** 沿用[全前景提示词拉近项](abcd.py#L34)。AC 共用正确的类别投影，内部系数 0.25，外层权重 0.1071。本轮没有使用备选的 0.10。
+
+## 运行方法
+
+在服务器上沿用第一次训练的数据和权重路径。默认数据为项目内的 `ovave_dataset_preprocessed`，权重依次查找 `/home/liuchi/OV-AVEL/checkpoint/imagebind_huge.pth`、`./.checkpoints/imagebind_huge.pth`。已配置好路径时无需再次设置。依赖版本见 [pip-requirements.txt](pip-requirements.txt)。
 
 ```bash
-# 如果使用默认位置，直接运行这一条
-bash run_abcd.sh
-```
-
-若数据和权重已放在其他位置，可用下面这组命令。把两条示例路径换成服务器上的绝对路径。环境变量只需在本次终端会话设置一次。
-
-```bash
+# 使用其他位置时，把示例路径替换为本机路径
 export SKEL_DATA_DIR="/data/ovave_dataset_preprocessed"
 export SKEL_IMAGEBIND="/data/checkpoint/imagebind_huge.pth"
 export CUDA_VISIBLE_DEVICES=0
 
-# 可选检查。不会训练
+# 查看四组的真实命令，随后检查目录、依赖、权重文件及 CUDA
+bash run_abcd.sh --dry-run
 bash run_abcd.sh --check
 
-# 在后台连续跑四组，断开 SSH 后可从日志查看进度
-nohup bash run_abcd.sh > "abcd_$(date +%Y%m%d_%H%M%S).log" 2>&1 &
+# 后台连续训练四组
+nohup bash run_abcd.sh > "round2_$(date +%Y%m%d_%H%M%S).log" 2>&1 &
 echo $!
 ```
 
-数据目录下应有 `train/audio`、`train/video`、`test/audio`、`test/video`，再按类别和视频 ID 存放 wav 与帧图片。训练脚本沿用原版数据划分，仍按 `test_dataloader` 的三项平均分挑选最佳轮次。比较结果时请注明这一点，不能当作独立留出测试集成绩。没有加入背景偏置、推理重排或其他免训练改动。
-
-启动时会检查数据目录、权重文件、训练依赖导入及 CUDA 是否可用。检查不会读取每个样本或完整加载权重。也可以通过 `--data-dir`、`--weights` 传路径，命令行参数优先。相对路径以项目目录为准。指定解释器可使用 `PYTHON=/path/to/env/bin/python bash run_abcd.sh`。
-
-## 四个独立实验
-
-| 单跑命令 | 对应开关 | 改动与位置 |
-|---|---|---|
-| `bash run_abcd.sh A` | `--exp_a` | [project_prompts](abcd.py#L7) 按类别取前 4 个提示词，修复原有引导损失的索引 |
-| `bash run_abcd.sh B` | `--exp_b` | [pool_text](abcd.py#L22) 保留句末位置，忽略其后的补齐位置。训练、聚类和评测都走这条文本路径 |
-| `bash run_abcd.sh C` | `--exp_c` | [full_foreground_pull](abcd.py#L34) 给全前景视频新增拉近项，系数 0.25，外层权重仍为 0.1071 |
-| `bash run_abcd.sh D` | `--exp_d` | [fuse_similarities](abcd.py#L44) 对应原方案 D3。训练和评测都用 `0.5*(a+v) - 0.25*abs(a-v)`，后续归一化不变 |
-
-A 只调整原有混合视频的提示词引导。为了让 C 能独立验证，单跑 C 时，原有混合视频损失仍走旧索引，新增的全前景项单独取本类别的正确提示词。AC 同开时复用同一份正确投影。若当前批没有全前景视频，新增项为零。B、D 都不会自动打开 A。
-
-[train.py](train.py) 负责开关、C 的损失和 D 的训练与评测调用。[模型文件](imagebind_finetune/models/imagebind_model.py) 负责接入 A、B 和 C 的提示词。四项计算函数集中在 [abcd.py](abcd.py)，没有新增可训练参数。[run_experiments.py](run_experiments.py) 负责串行调度、记录日志和汇总。
+数据目录下应有 `train/audio`、`train/video`、`test/audio`、`test/video`。检查只确认输入目录和权重文件存在，不扫描全部样本。支持 `--data-dir` 和 `--weights`，命令行参数优先。相对路径以本项目目录为准。可通过 `PYTHON=/path/to/env/bin/python bash run_abcd.sh` 指定解释器。
 
 ```bash
-# 以下各行是独立示例，按需运行
-bash run_abcd.sh --dry-run             # 只打印四条训练命令
-bash run_abcd.sh A C                   # 两次独立训练
-bash run_abcd.sh AC                    # 一次训练，同时开启 A、C
-bash run_abcd.sh BASE                  # 四项全部关闭，复跑原模型
-bash run_abcd.sh BASE A B C D          # 原版对照 + 四个单项，共五次
-bash run_abcd.sh ABCD                  # 一次训练，同时开启四项
-bash run_abcd.sh --epochs 10 --batch-size 16 --seed 54321
-python -m unittest -v test_abcd        # CPU 单元测试，无需实际数据和权重
+# 以下命令各自独立，按需使用
+bash run_abcd.sh AT AH        # 连续训练前两组
+bash run_abcd.sh ATH AC       # 只跑后两组
+bash run_abcd.sh A            # 复跑本轮的 A 对照
+bash run_abcd.sh BASE         # 关闭所有实验开关
+bash run_abcd.sh A B C D      # 明确复跑第一轮的四个单项
+python -m unittest -v test_abcd
 ```
 
-默认沿用原版 `run.sh` 的 5 轮、种子 54321、Adam 学习率 2e-5、训练与评测 batch 32、梯度裁剪 0.8、K=10、中心丢弃率 0.7、M=4 和 v1 指标。`--batch-size` 仅调整训练批量。组合命令中的空格区分不同训练任务，连写字母表示同一任务同时开启多项。
+默认仍为种子 54321、K-Means 随机状态 42、5 轮、Adam 学习率 2e-5、训练和评测 batch 32、梯度裁剪 0.8、K=10、中心丢弃率 0.7、M=4。训练脚本保持 v1 和 total 评测，仍按 test 上 Acc、片段 F1、事件 F1 的平均分选最佳轮。报告分数时应注明这种选轮方式。旧版 `bash run.sh` 仍是原模型单次训练入口。
 
-## 结果和失败恢复
+## 输出与补跑
 
-每次启动建立独立的 `ExpResults/ABCD_时间戳/`。可用 `--output /data/results` 指定其他父目录。原版会保存多份完整权重，连续训练前请预留磁盘空间。
+每次启动建立独立的 `ExpResults/ABCD_时间戳/`。目录前缀延续第一轮，组名分别为 `AT/`、`AH/`、`ATH/`、`AC/`。可用 `--output` 更换父目录。原版会保存多份完整权重，请预留磁盘空间。
 
-- `plan.json` 记录每一组的命令、设备设置、数据和权重路径。
-- `A/console.log` 至 `D/console.log` 是每组的实时训练日志，开头可核对四个布尔开关。用 `tail -f` 跟随启动输出中显示的实际日志路径。
-- 各组的 `result.json` 保存原始最佳平均分（0–1），同目录存放原版训练产生的检查点。
-- `summary.csv` 每完成一组立即增加一行，给出状态、退出码、最佳轮次（从 1 开始）、百分制 Avg、Acc、Seg F1、Event F1 及对应权重文件名。Avg 来自 `result.json`，分项来自日志，可能有舍入差。原版还会保存早期权重，按汇总表中的 `checkpoint` 找最佳文件。
-- 公共环境检查失败时不启动训练。某组返回错误后继续下一组，最终有失败则脚本返回非零。若只有 B 失败，修复后运行 `bash run_abcd.sh B`。若服务器在 C 中途停止，运行 `bash run_abcd.sh C D`。补跑会从预训练权重重新开始并创建新目录，保留以前的结果。
+| 文件 | 用途 |
+|---|---|
+| `plan.json` | 每组的实际命令、设备设置、数据和权重路径 |
+| `summary.csv` | 每组完成后立即写入状态、退出码、最佳轮次、百分制 Avg 与分项、对应权重文件名 |
+| 各组的 `console.log`、`result.json` | 完整日志与原始最佳分数（0–1）。优先按汇总表找权重，早期额外保存的权重也可能带有 best 字样 |
+| 各组的 `epoch_metrics.csv` | 每轮一行，轮次从 1 开始，保留未四舍五入的总体指标，并记录下列诊断数据 |
+| 各组的 `predictions_01.npz` 等 | 每轮的 `vid_name`、`cls_type`、逐秒 `pred` 和 `truth`、`bg_id`、前两名分差 `top2_gap`、逐视频 `seg_f1` 与 `event_f1`。用 `numpy.load(path, allow_pickle=False)` 读取 |
+
+[逐轮诊断](utils/epoch_report.py) 仅记录已有评测的结果，不增加模型前向、不修改预测或参与选轮。总分继续使用原版聚合方式。Seen 和 Unseen 根据视频 ID 关联 `close/open`，在相同的 68 类候选中按视频等权统计。带 `_pct` 的列为百分制，无有效样本的诊断项留空。
+
+- `fg_one_second_holes` 统计同一真实前景段内，前后两秒正确、中间一秒错误的次数。
+- `pure_bg_false_alarm_pct` 统计全背景视频中出现过前景误报的视频比例。
+- `singleton_recall_pct` 统计仅持续一秒的真实事件中，在该秒命中正确类别的比例，包含首尾。
+- `one_second_pause_filled_pct` 统计同一类两段前景之间的一秒停顿被填平的比例，要求停顿前后都命中真实类别。
+
+公共环境检查失败时不启动训练。某组返回错误后队列继续，最终有失败则脚本返回非零。仅 AH 失败时运行 `bash run_abcd.sh AH`。补跑会重启该组并另建目录，保留以前的日志和模型。
 
 ---
 

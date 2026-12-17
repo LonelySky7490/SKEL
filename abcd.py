@@ -46,3 +46,18 @@ def fuse_similarities(audio, vision, signed=False):
     if signed:
         return 0.5 * (audio + vision) - 0.25 * (audio - vision).abs()
     return torch.sqrt(F.relu(audio * vision))
+
+
+def hard_two_cross_entropy(logits, labels):
+    """H: reweight the two hardest seconds in all-foreground or all-background clips."""
+    # logits [B,10,C], labels [B,10]. Rank by competitor margin, not by CE.
+    ce = F.cross_entropy(logits.transpose(1, 2), labels, reduction="none")
+    with torch.no_grad():
+        target = labels.unsqueeze(-1)
+        correct = logits.gather(-1, target).squeeze(-1)
+        competitor = logits.scatter(-1, target, -torch.inf).amax(dim=-1)
+        hardest = (competitor - correct).topk(2, dim=1).indices
+        constant = (labels == labels[:, :1]).all(dim=1)
+    ordinary = ce.mean(dim=1)
+    hard = ce.gather(1, hardest).mean(dim=1)
+    return torch.where(constant, 0.85 * ordinary + 0.15 * hard, ordinary).mean()
