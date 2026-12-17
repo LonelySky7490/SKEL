@@ -1,4 +1,4 @@
-"""Independent SKEL ablations. No trainable weights or mutable run state here."""
+"""Independent SKEL interventions without extra trainable weights."""
 
 import torch
 import torch.nn.functional as F
@@ -61,3 +61,52 @@ def hard_two_cross_entropy(logits, labels):
     ordinary = ce.mean(dim=1)
     hard = ce.gather(1, hardest).mean(dim=1)
     return torch.where(constant, 0.85 * ordinary + 0.15 * hard, ordinary).mean()
+
+
+def training_schedule(optimizer, early_decay=False):
+    """ATLR takes its first smaller step at epoch 4 (scheduler steps at epoch end)."""
+    milestones, gamma = ([3], 0.25) if early_decay else ([10, 20, 30], 0.75)
+    return torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=milestones, gamma=gamma)
+
+
+def peer_support(scores, bg_id):
+    """V: bounded foreground evidence from the OTHER seconds of the same video."""
+    # scores: [B,T,C] after SKEL normalization. No class labels or batch peers.
+    others = scores.size(1) - 1
+    if others == 0:
+        return scores
+    with torch.no_grad():
+        top = scores.topk(2, dim=-1)
+        winner = top.indices[..., 0]
+        eligible = winner.ne(bg_id) & (top.values[..., 0] > top.values[..., 1])
+        votes = F.one_hot(winner, num_classes=scores.size(-1)) * eligible.unsqueeze(-1)
+        majority = 2 * (votes.sum(dim=1, keepdim=True) - votes) > others
+    # Only the discrete gate is detached. The classification loss also trains
+    # the other seconds that support this decision. No recursive voting.
+    probs = (scores / 0.10).softmax(dim=-1)
+    support = (probs.sum(dim=1, keepdim=True) - probs) / others
+    return scores + 0.15 * majority * support
+
+
+def foreground_av_contrast(audio, vision, labels, categories, bg_id):
+    """X: retrieve the matching student clip across modalities, in both directions."""
+    # Only annotated foreground seconds contribute. A same-class clip is
+    # ambiguous as a negative, and a pure-background clip has no positive.
+    fg = labels.ne(bg_id)
+    valid = fg.any(dim=1) & categories.ne(bg_id)
+    negative = valid[:, None] & valid[None, :] & categories[:, None].ne(categories[None, :])
+    eligible = negative.any(dim=1)
+    index = torch.arange(labels.size(0), device=labels.device)
+    allowed = negative | torch.eye(labels.size(0), device=labels.device, dtype=torch.bool)
+
+    def pool(features):
+        mean = (features * fg.unsqueeze(-1)).sum(dim=1) / fg.sum(dim=1, keepdim=True).clamp_min(1)
+        return F.normalize(mean, dim=-1)
+
+    similarities = pool(audio) @ pool(vision).T / 0.07
+    # The diagonal stays finite even for rows without negatives. Those rows
+    # receive zero weight so an all-background or one-class batch is safe.
+    logits = similarities.masked_fill(~allowed, -torch.inf)
+    a2v = F.cross_entropy(logits, index, reduction="none")
+    v2a = F.cross_entropy(logits.T, index, reduction="none")
+    return (0.5 * (a2v + v2a) * eligible).sum() / eligible.sum().clamp_min(1)

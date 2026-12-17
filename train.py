@@ -9,7 +9,6 @@ import torch.nn.functional as F
 from torch.nn.utils import clip_grad_norm_ 
 from torch.utils.data import DataLoader
 from tensorboardX import SummaryWriter
-from torch.optim.lr_scheduler import StepLR, MultiStepLR
 from sklearn.cluster import KMeans
 
 from utils.visualizer import check_space_distribution
@@ -17,14 +16,15 @@ import numpy as np
 from configs.opts import parser
 from utils import AverageMeter, Prepare_logger, get_and_save_args
 from utils.eval_metrics import segment_level, event_level
-from utils.epoch_report import save_epoch_report
+from utils.epoch_report import save_epoch_report, score_evidence
 
 from imagebind_finetune.models import imagebind_model as imagebind_model_fully
 from imagebind_finetune.models.imagebind_model import ModalityType
 from einops import rearrange, repeat, reduce
 from dataloader import OVAVE_Dataset
 from config import cfg
-from abcd import full_foreground_pull, fuse_similarities, hard_two_cross_entropy
+from abcd import (full_foreground_pull, fuse_similarities, hard_two_cross_entropy,
+                  training_schedule, peer_support, foreground_av_contrast)
 import pdb
 
 parser.add_argument('--num_clusters', type=int, default=20, help='Number of clusters for KMeans')
@@ -44,6 +44,10 @@ parser.add_argument('--exp_c', action='store_true', help='Add positive prompt gu
 parser.add_argument('--exp_d', action='store_true', help='Use signed fusion for training and evaluation')
 parser.add_argument('--exp_t', action='store_true', help='Enable the temporal distance bias in self-attention')
 parser.add_argument('--exp_h', action='store_true', help='Upweight the two hardest seconds of constant-label clips')
+parser.add_argument('--full_fg_weight', type=float, default=0.25, help='Inner coefficient for --exp_c')
+parser.add_argument('--exp_lr', action='store_true', help='Multiply LR by 0.25 after epoch 3')
+parser.add_argument('--exp_v', action='store_true', help='Use other seconds as foreground evidence')
+parser.add_argument('--exp_x', action='store_true', help='Train with paired foreground audio/vision contrast')
 
 args = get_and_save_args(parser)
 
@@ -239,7 +243,7 @@ def main():
         if params.requires_grad: print(name)
 
     optimizer = torch.optim.Adam(filter(lambda p: p.requires_grad, mainModel.parameters()), lr=args.lr)
-    scheduler = MultiStepLR(optimizer, milestones=[10, 20, 30], gamma=0.75)
+    scheduler = training_schedule(optimizer, early_decay=args.exp_lr)
 
     criterion = nn.BCEWithLogitsLoss().cuda()
     criterion_event = nn.CrossEntropyLoss().cuda()
@@ -271,6 +275,7 @@ def main():
 
     best_accuracy = 0
     for epoch in range(args.n_epoch):
+        logger.info(f"Epoch {epoch + 1} learning rate: {optimizer.param_groups[0]['lr']:.8g}")
         loss = train_epoch(mainModel, train_dataloader, criterion, criterion_event, criterion_center,
                            optimizer, epoch, latest_cluster_bank, latest_index_to_cluster)
 
@@ -422,6 +427,8 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         pred_logits = (pred_logits - x_min) / (x_max - x_min + 1e-8) * valid_mask
 
 
+        if args.exp_v:
+            pred_logits = peer_support(pred_logits, cfg.TRAIN_BG_CLASS_ID)
         if torch.sum(pred_logits.isnan()) > 0: continue
 
         if args.exp_h:
@@ -478,7 +485,7 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
 
             guide_loss = ((loss_v + loss_v_pull).sum() + (loss_a + loss_a_pull).sum()) / num_valid
             if args.exp_c:
-                guide_loss = guide_loss + 0.25 * full_foreground_pull(
+                guide_loss = guide_loss + args.full_fg_weight * full_foreground_pull(
                     embeddings['full_fg_prompts'], category_labels, fg_mask, bg_id, v_fg_avg, a_fg_avg
                 )
             loss = loss + 0.1071 * guide_loss
@@ -511,6 +518,14 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         loss_kd = 0.2083 * (loss_kd_v + loss_kd_a)
         loss = loss + loss_kd
 
+        if args.exp_x:
+            # Use the student features, before class-center injection. Test
+            # videos are never paired with one another.
+            av_contrast = foreground_av_contrast(
+                embeddings['audio_student'], embeddings['vision_student'],
+                full_labels, category_labels, cfg.TRAIN_BG_CLASS_ID)
+            loss = loss + 0.02 * av_contrast
+
         loss.backward()
         if args.clip_gradient is not None:
             total_norm = clip_grad_norm_(filter(lambda p: p.requires_grad, model.parameters()), args.clip_gradient)
@@ -530,6 +545,8 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         end_time = time.time()
 
         if n_iter % args.print_iter_freq == 0:
+            if args.exp_x:
+                logger.info(f"Foreground AV contrast (before weight): {av_contrast.item():.5f}")
             logger.info(
                 f'Train Epoch: [{epoch}][{n_iter}/{len(train_dataloader)}]\t'
                 f'Loss {losses.val:.4f} ({losses.avg:.4f})\t'
@@ -553,6 +570,7 @@ def compute_cross_modal_similarity(tensor_a, tensor_t):
 @torch.no_grad()
 def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eval_only=False):
     report_batches = [] if args.result_file and not eval_only else None
+    evidence_batches = []
     batch_time = AverageMeter()
     losses = AverageMeter()
     accuracy = AverageMeter()
@@ -619,6 +637,10 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
         pred_logits = (pred_logits - x_min) / (x_max - x_min + 1e-8) * valid_mask
 
 
+        before_vote = pred_logits if args.exp_v else None
+        if args.exp_v:
+            pred_logits = peer_support(pred_logits, cfg.TOTAL_BG_CLASS_ID)
+
         if args.test_strategy_type == 'v1':
             loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
             acc = compute_accuracy_supervised_v1(pred_logits, full_labels, bg_flag=cfg.TOTAL_BG_CLASS_ID)
@@ -628,6 +650,8 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
             seg_fscore.update(np.mean(seg), n=1)
             eve_fscore.update(np.mean(eve), n=1)
             if report_batches is not None:
+                evidence_batches.append(score_evidence(
+                    pred_logits, full_labels, cfg.TOTAL_BG_CLASS_ID, before_vote))
                 top = pred_logits.topk(2, dim=-1).values
                 report_batches.append((np.asarray(vid_name, dtype=str), pred_logits.argmax(-1).cpu().numpy(),
                                        full_labels.cpu().numpy(), (top[..., 0] - top[..., 1]).cpu().numpy(),
@@ -653,7 +677,7 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
     if report_batches:
         save_epoch_report(args.snapshot_pref, epoch + 1, report_batches,
                           val_dataloader.dataset.split_meta_df, cfg.TOTAL_BG_CLASS_ID,
-                          (accuracy.avg, seg_fscore.avg, eve_fscore.avg))
+                          (accuracy.avg, seg_fscore.avg, eve_fscore.avg), evidence_batches)
     return (accuracy.avg + seg_fscore.avg + eve_fscore.avg) / 3
 
 

@@ -16,7 +16,14 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_GROUPS = ("AT", "AH", "ATH", "AC")
+ROUND_THREE = {
+    "ATC10": ("--exp_c", "--full_fg_weight", "0.10"),
+    "ATLR": ("--exp_lr",),
+    "ATV": ("--exp_v",),
+    "ATX": ("--exp_x",),
+}
+DEFAULT_GROUPS = tuple(ROUND_THREE)
+ROUND_TWO = ("AT", "AH", "ATH", "AC")
 METRICS = ("acc_pct", "seg_f1_pct", "event_f1_pct")
 FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
           *METRICS, "checkpoint", "log", "gpu")
@@ -24,17 +31,18 @@ FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
 
 def group_name(text):
     name = text.upper()
-    if name == "BASE" or name in DEFAULT_GROUPS:
+    if name == "BASE" or name in ROUND_THREE or name in ROUND_TWO:
         return name
     if not name or len(set(name)) != len(name) or set(name) - set("ABCD"):
-        raise argparse.ArgumentTypeError("Use AT, AH, ATH, AC, BASE or a first-round ABCD combination")
+        raise argparse.ArgumentTypeError(
+            "Use ATC10, ATLR, ATV, ATX, AT, AH, ATH, AC, BASE or a first-round ABCD combination")
     return "".join(sorted(name))
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("groups", nargs="*", type=group_name, default=list(DEFAULT_GROUPS),
-                        help="default: AT AH ATH AC. T = temporal distance, H = two hardest seconds")
+                        help="default: ATC10 ATLR ATV ATX. Previous groups still work explicitly.")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=54321)
     parser.add_argument("--gpus", type=int, choices=(1, 2), default=1,
@@ -69,7 +77,10 @@ def select_devices(visible, count):
 
 
 def build_command(group, directory, args):
-    flags = [] if group == "BASE" else ["--exp_" + letter.lower() for letter in group]
+    if group in ROUND_THREE:
+        flags = ["--exp_a", "--exp_t", *ROUND_THREE[group]]
+    else:
+        flags = [] if group == "BASE" else ["--exp_" + letter.lower() for letter in group]
     return [
         sys.executable, "-u", "train.py", "--lr", "2e-5", "--seed", str(args.seed),
         "--model", "fine_tune_baseline_v1_train_fully",
@@ -216,6 +227,8 @@ def main():
     commands = {g: build_command(g, output / g, args) for g in args.groups}
     print(f"Data: {data}\nWeights: {weights}\nQueue: {' -> '.join(args.groups)}")
     print(f"Independent GPU slots: {', '.join(devices)}. Batch per experiment: {args.batch_size}.")
+    if "ATLR" in args.groups and args.epochs <= 3:
+        print("ATLR only changes the learning rate from epoch 4. This run is equivalent to AT.")
     if args.dry_run:
         for i, (group, cmd) in enumerate(commands.items()):
             slot = (f"GPU {devices[i % len(devices)]}" if i < len(devices) or len(devices) == 1

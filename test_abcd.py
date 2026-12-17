@@ -186,10 +186,10 @@ class Queue(unittest.TestCase):
             with self.assertRaises(argparse.ArgumentTypeError):
                 runner.group_name(name)
 
-    def test_round_two_defaults_and_single_runs(self):
+    def test_round_two_explicit_queue_and_single_runs(self):
         expected = {"AT": ["--exp_a", "--exp_t"], "AH": ["--exp_a", "--exp_h"],
                     "ATH": ["--exp_a", "--exp_t", "--exp_h"], "AC": ["--exp_a", "--exp_c"]}
-        with patch.object(sys, "argv", ["runner"]):
+        with patch.object(sys, "argv", ["runner", *expected]):
             defaults = runner.parse_args()
         self.assertEqual(defaults.groups, list(expected))
         self.assertEqual((defaults.seed, defaults.epochs, defaults.batch_size), (54321, 5, 32))
@@ -224,7 +224,7 @@ print('best model is saved to ', path.parent / 'extra.pth.tar')
 path.write_text('{"best_metric": 0.51}')
 """)
             with patch.object(runner, "ROOT", root), patch.object(runner, "check_environment"), \
-                    patch.object(sys, "argv", ["runner", "--output", str(root)]), \
+                    patch.object(sys, "argv", ["runner", "AT", "AH", "ATH", "AC", "--output", str(root)]), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(runner.main(), 1)
             folder, = root.glob("ABCD_*")
