@@ -29,10 +29,8 @@ gpu = os.environ['CUDA_VISIBLE_DEVICES']
 assert ',' not in gpu
 assert arg('--seed') == '54321' and arg('--train_batch_size') == '32'
 assert arg('--n_epoch') == '5' and arg('--lr') == '2e-5'
-expected = {'ATC10': '--exp_c', 'ATLR': '--exp_lr', 'ATV': '--exp_v', 'ATX': '--exp_x'}
-assert [s for s in sys.argv if s.startswith('--exp_')] == ['--exp_a', '--exp_t', expected[group]]
-if group == 'ATC10':
-    assert float(arg('--full_fg_weight')) == 0.10
+extras = {'ATVN': [], 'ATVNE': ['--exp_edge'], 'ATVNS': ['--exp_student'], 'ATVNP': ['--exp_path']}
+assert [s for s in sys.argv if s.startswith('--exp_')] == ['--exp_a', '--exp_t', '--exp_v', '--exp_n'] + extras[group]
 assert Path(arg('--snapshot_pref')) == result.parent
 print(group, gpu)
 busy = root / ('busy_' + gpu)
@@ -40,12 +38,12 @@ busy.touch(exist_ok=False)
 try:
     (root / group / 'started').touch(exist_ok=False)
     if os.environ.get('OVERLAP_TEST'):
-        wait_for = {'ATC10': 'ATV', 'ATLR': 'ATC10', 'ATV': 'ATX'}.get(group)
+        wait_for = {'ATVN': 'ATVNS', 'ATVNE': 'ATVN', 'ATVNS': 'ATVNP'}.get(group)
         deadline = time.monotonic() + 8
         while wait_for and not (root / wait_for / 'started').exists():
             assert time.monotonic() < deadline, 'jobs did not overlap'
             time.sleep(0.02)
-        if group == 'ATLR' and os.environ.get('FAIL_ATLR'):
+        if group == 'ATVNE' and os.environ.get('FAIL_ATVNE'):
             sys.exit(17)
     result.write_text('{"best_metric": 0.51}')
 finally:
@@ -93,13 +91,15 @@ def empty(n, device):
             weights.write_bytes(b"sample")
             env = dict(os.environ, PYTHON=sys.executable, CUDA_VISIBLE_DEVICES="3,5",
                        SKEL_DATA_DIR=tmp, SKEL_IMAGEBIND=str(weights),
-                       OVERLAP_TEST="yes" if count == 2 else "", FAIL_ATLR="yes" if fail else "")
-            cmd = ["bash", str(root / "run_abcd.sh"), "--gpus", str(count)]
+                       OVERLAP_TEST="yes" if count == 2 else "", FAIL_ATVNE="yes" if fail else "")
+            cmd = ["bash", str(root / "run_abcd.sh")]
+            if count == 2:
+                cmd += ["--gpus", "2"]
             result = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=25)
             self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
             output, = (root / "ExpResults").glob("ABCD_*")
             plan = json.loads((output / "plan.json").read_text())
-            expected = {"ATC10": "3", "ATLR": "5", "ATV": "5", "ATX": "3"}
+            expected = {"ATVN": "3", "ATVNE": "5", "ATVNS": "5", "ATVNP": "3"}
             if count == 1:
                 expected = dict.fromkeys(expected, "3")
             self.assertEqual(plan["gpu_by_experiment"], expected)
@@ -107,10 +107,12 @@ def empty(n, device):
             with (output / "summary.csv").open() as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual(len(rows), 4)
+            if count == 1:
+                self.assertEqual([r["experiment"] for r in rows], list(expected))
             self.assertEqual({r["experiment"]: r["gpu"] for r in rows}, expected)
             for row in rows:
                 name = row["experiment"]
-                failed = fail and name == "ATLR"
+                failed = fail and name == "ATVNE"
                 self.assertEqual(row["exit_code"], "17" if failed else "0")
                 self.assertEqual(row["status"], "failed" if failed else "done")
                 self.assertEqual(Path(row["log"]).read_text().strip(), f"{name} {expected[name]}")

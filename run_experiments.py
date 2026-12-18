@@ -22,7 +22,13 @@ ROUND_THREE = {
     "ATV": ("--exp_v",),
     "ATX": ("--exp_x",),
 }
-DEFAULT_GROUPS = tuple(ROUND_THREE)
+ROUND_FOUR = {
+    "ATVN": (),
+    "ATVNE": ("--exp_edge",),
+    "ATVNS": ("--exp_student",),
+    "ATVNP": ("--exp_path",),
+}
+DEFAULT_GROUPS = tuple(ROUND_FOUR)
 ROUND_TWO = ("AT", "AH", "ATH", "AC")
 METRICS = ("acc_pct", "seg_f1_pct", "event_f1_pct")
 FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
@@ -31,18 +37,19 @@ FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
 
 def group_name(text):
     name = text.upper()
-    if name == "BASE" or name in ROUND_THREE or name in ROUND_TWO:
+    if name == "BASE" or name in ROUND_FOUR or name in ROUND_THREE or name in ROUND_TWO:
         return name
     if not name or len(set(name)) != len(name) or set(name) - set("ABCD"):
         raise argparse.ArgumentTypeError(
-            "Use ATC10, ATLR, ATV, ATX, AT, AH, ATH, AC, BASE or a first-round ABCD combination")
+            "Use ATVN, ATVNE, ATVNS, ATVNP, ATC10, ATLR, ATV, ATX, AT, AH, ATH, AC, "
+            "BASE or a first-round ABCD combination")
     return "".join(sorted(name))
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("groups", nargs="*", type=group_name, default=list(DEFAULT_GROUPS),
-                        help="default: ATC10 ATLR ATV ATX. Previous groups still work explicitly.")
+                        help="default: ATVN ATVNE ATVNS ATVNP. Previous groups still work explicitly.")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=54321)
     parser.add_argument("--gpus", type=int, choices=(1, 2), default=1,
@@ -77,7 +84,9 @@ def select_devices(visible, count):
 
 
 def build_command(group, directory, args):
-    if group in ROUND_THREE:
+    if group in ROUND_FOUR:
+        flags = ["--exp_a", "--exp_t", "--exp_v", "--exp_n", *ROUND_FOUR[group]]
+    elif group in ROUND_THREE:
         flags = ["--exp_a", "--exp_t", *ROUND_THREE[group]]
     else:
         flags = [] if group == "BASE" else ["--exp_" + letter.lower() for letter in group]

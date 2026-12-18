@@ -19,7 +19,7 @@ class ThirdRound(unittest.TestCase):
     def test_queue_changes_only_the_declared_flags(self):
         flags = {"ATC10": ["--exp_c", "--full_fg_weight", "0.10"], "ATLR": ["--exp_lr"],
                  "ATV": ["--exp_v"], "ATX": ["--exp_x"]}
-        with patch.object(sys, "argv", ["runner"]):
+        with patch.object(sys, "argv", ["runner", *flags]):
             opts = runner.parse_args()
         self.assertEqual(opts.groups, list(flags))
         self.assertEqual((opts.gpus, opts.batch_size, opts.epochs, opts.seed), (1, 32, 5, 54321))

@@ -110,3 +110,67 @@ def foreground_av_contrast(audio, vision, labels, categories, bg_id):
     a2v = F.cross_entropy(logits, index, reduction="none")
     v2a = F.cross_entropy(logits.T, index, reduction="none")
     return (0.5 * (a2v + v2a) * eligible).sum() / eligible.sum().clamp_min(1)
+
+
+def guard_background(scores, voted, bg_id):
+    """Keep a background leader if neither immediate neighbor backs the bonus.
+
+    Both the leader and neighbors come from the same pre-vote predictions,
+    so a local correction cannot enable another correction farther away.
+    """
+    winner = scores.argmax(dim=-1)
+    padded = F.pad(winner, (1, 1), value=-1)
+    classes = torch.arange(scores.size(-1), device=scores.device)
+    adjacent = ((padded[:, :-2, None] == classes) | (padded[:, 2:, None] == classes))
+    keep_bonus = winner.ne(bg_id).unsqueeze(-1) | adjacent
+    return torch.where(keep_bonus, voted, scores)
+
+
+def boundary_margin(scores, labels, bg_id):
+    """On a real onset/offset, rank event-vs-background evidence across the edge."""
+    left, right = labels[:, :-1], labels[:, 1:]
+    onset = left.eq(bg_id) & right.ne(bg_id)
+    edge = left.eq(bg_id) ^ right.eq(bg_id)
+    event = torch.where(onset, right, left).unsqueeze(-1)
+    margin = scores - scores[..., bg_id:bg_id + 1]
+    change = (margin[:, 1:] - margin[:, :-1]).gather(-1, event).squeeze(-1)
+    oriented = torch.where(onset, change, -change)
+    return (F.relu(0.10 - oriented) * edge).sum() / edge.sum().clamp_min(1)
+
+
+def _path_messages(fg, bg):
+    """Best prefix ending at each possible next state, excluding its emission."""
+    # Parallel two-state chains, one per foreground candidate. No start penalty.
+    to_bg = to_fg = torch.zeros_like(fg[:, 0])
+    before_bg, before_fg = [to_bg], [to_fg]
+    for t in range(fg.size(1) - 1):
+        end_bg = to_bg + bg[:, t]
+        end_fg = to_fg + fg[:, t]
+        to_bg = torch.maximum(end_bg, end_fg - 0.06)
+        to_fg = torch.maximum(end_fg, end_bg - 0.06)
+        before_bg.append(to_bg)
+        before_fg.append(to_fg)
+    return torch.stack(before_bg, dim=1), torch.stack(before_fg, dim=1)
+
+
+def path_support(scores, bg_id):
+    """Bounded max-marginal correction for one foreground class with optional gaps."""
+    if scores.size(1) <= 1 or scores.size(-1) <= 1:
+        return scores
+    bg = scores[..., bg_id:bg_id + 1]
+    fg = torch.cat((scores[..., :bg_id], scores[..., bg_id + 1:]), dim=-1)
+    left_bg, left_fg = _path_messages(fg, bg)
+    right_bg, right_fg = _path_messages(fg.flip(1), bg.flip(1))
+    # Even at a background second, both halves must use the SAME class.
+    best_bg = (left_bg + right_bg.flip(1)).amax(dim=-1, keepdim=True)
+    context = left_fg + right_fg.flip(1) - best_bg
+    adjusted = fg + 0.5 * context.clamp(-0.12, 0.12)
+    return torch.cat((adjusted[..., :bg_id], bg, adjusted[..., bg_id:]), dim=-1)
+
+
+def vote_stages(scores, bg_id, *, local=False, path=False):
+    """Return the final predictions and the two intermediate scores for auditing."""
+    voted = peer_support(scores, bg_id)
+    guarded = guard_background(scores, voted, bg_id) if local else voted
+    final = path_support(guarded, bg_id) if path else guarded
+    return final, voted, guarded

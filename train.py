@@ -24,7 +24,7 @@ from einops import rearrange, repeat, reduce
 from dataloader import OVAVE_Dataset
 from config import cfg
 from abcd import (full_foreground_pull, fuse_similarities, hard_two_cross_entropy,
-                  training_schedule, peer_support, foreground_av_contrast)
+                  training_schedule, vote_stages, boundary_margin, foreground_av_contrast)
 import pdb
 
 parser.add_argument('--num_clusters', type=int, default=20, help='Number of clusters for KMeans')
@@ -49,7 +49,19 @@ parser.add_argument('--exp_lr', action='store_true', help='Multiply LR by 0.25 a
 parser.add_argument('--exp_v', action='store_true', help='Use other seconds as foreground evidence')
 parser.add_argument('--exp_x', action='store_true', help='Train with paired foreground audio/vision contrast')
 
+parser.add_argument('--exp_n', action='store_true', help='Guard background with pre-vote neighbors')
+round_four = parser.add_mutually_exclusive_group()
+round_four.add_argument('--exp_edge', action='store_true', help='Train on the two sides of real event boundaries')
+round_four.add_argument('--exp_student', action='store_true', help='Share classification loss with the student')
+round_four.add_argument('--exp_path', action='store_true', help='Use single-class temporal path support')
+
 args = get_and_save_args(parser)
+if args.exp_n and not args.exp_v:
+    parser.error("--exp_n requires --exp_v")
+if (args.exp_edge or args.exp_student or args.exp_path) and not args.exp_n:
+    parser.error("Fourth-round variants require --exp_v --exp_n")
+if args.exp_student and args.disable_cluster_module:
+    parser.error("--exp_student requires the teacher/student cluster module")
 
 SEED = args.seed
 random.seed(SEED)
@@ -387,54 +399,23 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
 
         embeddings = model(inputs)
 
-        audio_feas = embeddings['audio']
-        visual_feas = embeddings['vision']
-        text_feas = embeddings['text']
-        text_feas = text_feas.unsqueeze(0).repeat(bs, 1, 1)
-
-        alpha_v, beta_v = embeddings['alpha_v'], embeddings['beta_v']
-        alpha_a, beta_a = embeddings['alpha_a'], embeddings['beta_a']
-
-        simm_at = compute_cross_modal_similarity(audio_feas, text_feas)
-        simm_vt = compute_cross_modal_similarity(visual_feas, text_feas)
-
-        margin_v = simm_vt.max(dim=-1)[0] - simm_vt.mean(dim=-1) # [B, T]
-        margin_a = simm_at.max(dim=-1)[0] - simm_at.mean(dim=-1) # [B, T]
-
-        Q_v_raw = margin_v.max(dim=-1, keepdim=True)[0].unsqueeze(-1) # [B, 1, 1]
-        Q_a_raw = margin_a.max(dim=-1, keepdim=True)[0].unsqueeze(-1) # [B, 1, 1]
-
-        Q_v_calib = Q_v_raw * alpha_v + beta_v
-        Q_a_calib = Q_a_raw * alpha_a + beta_a
-
-        Q_v = F.softplus(Q_v_calib)
-        Q_a = F.softplus(Q_a_calib)
-
-        w_v = Q_v / (Q_v + Q_a + 1e-8) # [B, 1, 1]
-        w_a = Q_a / (Q_v + Q_a + 1e-8) # [B, 1, 1]
-
-
-        drop_thresh = 0.1
-        valid_mask = ((w_v >= drop_thresh) & (w_a >= drop_thresh)).float() # [B, 1, 1]
-
-        pred_logits = fuse_similarities(simm_at, simm_vt, signed=args.exp_d)
-
-
-        pred_logits = pred_logits * valid_mask
-
-        x_min = (pred_logits.min(-1)[0]).unsqueeze(-1)
-        x_max = (pred_logits.max(-1)[0]).unsqueeze(-1)
-        pred_logits = (pred_logits - x_min) / (x_max - x_min + 1e-8) * valid_mask
-
-
-        if args.exp_v:
-            pred_logits = peer_support(pred_logits, cfg.TRAIN_BG_CLASS_ID)
+        pred_logits, _, _, _ = classification_scores(embeddings, cfg.TRAIN_BG_CLASS_ID)
         if torch.sum(pred_logits.isnan()) > 0: continue
 
         if args.exp_h:
             loss = hard_two_cross_entropy(pred_logits, full_labels)
         else:
             loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
+
+        if args.exp_edge:
+            edge_loss = boundary_margin(pred_logits, full_labels, cfg.TRAIN_BG_CLASS_ID)
+            loss = loss + 0.05 * edge_loss
+
+        if args.exp_student and has_bank:
+            # Reuse the student before injection. No second ImageBind forward.
+            student_logits, _, _, _ = classification_scores(embeddings, cfg.TRAIN_BG_CLASS_ID, student=True)
+            student_ce = criterion_event(student_logits.transpose(1, 2), full_labels)
+            loss = 0.8 * loss + 0.2 * student_ce
 
         loss = loss + 124.6268 * embeddings.get('aux_loss', torch.tensor(0.0).cuda())
 
@@ -545,6 +526,10 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         end_time = time.time()
 
         if n_iter % args.print_iter_freq == 0:
+            if args.exp_edge:
+                logger.info(f"Boundary margin loss (before weight): {edge_loss.item():.5f}")
+            if args.exp_student and has_bank:
+                logger.info(f"Direct student CE (before weight): {student_ce.item():.5f}")
             if args.exp_x:
                 logger.info(f"Foreground AV contrast (before weight): {av_contrast.item():.5f}")
             logger.info(
@@ -565,6 +550,32 @@ def compute_cross_modal_similarity(tensor_a, tensor_t):
     tensor_t_expanded = tensor_t.unsqueeze(1).expand(B, T, C, D)
     cos_sim = F.cosine_similarity(tensor_a_expanded, tensor_t_expanded, dim=-1)
     return cos_sim
+
+
+def classification_scores(outputs, bg_id, *, student=False):
+    """Use the same SKEL scoring, normalization and temporal rules in all paths."""
+    audio = outputs['audio_student' if student else 'audio']
+    vision = outputs['vision_student' if student else 'vision']
+    text = outputs['text'].unsqueeze(0).repeat(audio.size(0), 1, 1)
+    simm_at = compute_cross_modal_similarity(audio, text)
+    simm_vt = compute_cross_modal_similarity(vision, text)
+    margin_v = simm_vt.max(dim=-1)[0] - simm_vt.mean(dim=-1)
+    margin_a = simm_at.max(dim=-1)[0] - simm_at.mean(dim=-1)
+    q_v = F.softplus(margin_v.max(dim=-1, keepdim=True)[0].unsqueeze(-1)
+                     * outputs['alpha_v'] + outputs['beta_v'])
+    q_a = F.softplus(margin_a.max(dim=-1, keepdim=True)[0].unsqueeze(-1)
+                     * outputs['alpha_a'] + outputs['beta_a'])
+    w_v = q_v / (q_v + q_a + 1e-8)
+    w_a = q_a / (q_v + q_a + 1e-8)
+    valid = ((w_v >= 0.1) & (w_a >= 0.1)).float()
+    scores = fuse_similarities(simm_at, simm_vt, signed=args.exp_d) * valid
+    low = scores.min(-1)[0].unsqueeze(-1)
+    high = scores.max(-1)[0].unsqueeze(-1)
+    scores = (scores - low) / (high - low + 1e-8) * valid
+    if not args.exp_v:
+        return scores, None, None, None
+    final, voted, guarded = vote_stages(scores, bg_id, local=args.exp_n, path=args.exp_path)
+    return final, scores, voted, guarded
 
 
 @torch.no_grad()
@@ -600,46 +611,7 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
 
         outputs = model(inputs)
 
-        audio_feas = outputs['audio']
-        visual_feas = outputs['vision']
-        text_feas = outputs['text'].unsqueeze(0).repeat(bs, 1, 1)
-
-        alpha_v, beta_v = outputs['alpha_v'], outputs['beta_v']
-        alpha_a, beta_a = outputs['alpha_a'], outputs['beta_a']
-
-        simm_at = compute_cross_modal_similarity(audio_feas, text_feas)
-        simm_vt = compute_cross_modal_similarity(visual_feas, text_feas)
-
-        margin_v = simm_vt.max(dim=-1)[0] - simm_vt.mean(dim=-1) # [B, T]
-        margin_a = simm_at.max(dim=-1)[0] - simm_at.mean(dim=-1) # [B, T]
-
-        Q_v_raw = margin_v.max(dim=-1, keepdim=True)[0].unsqueeze(-1) # [B, 1, 1]
-        Q_a_raw = margin_a.max(dim=-1, keepdim=True)[0].unsqueeze(-1) # [B, 1, 1]
-
-        Q_v_calib = Q_v_raw * alpha_v + beta_v
-        Q_a_calib = Q_a_raw * alpha_a + beta_a
-
-        Q_v = F.softplus(Q_v_calib)
-        Q_a = F.softplus(Q_a_calib)
-
-        w_v = Q_v / (Q_v + Q_a + 1e-8)
-        w_a = Q_a / (Q_v + Q_a + 1e-8)
-
-        drop_thresh = 0.1
-        valid_mask = ((w_v >= drop_thresh) & (w_a >= drop_thresh)).float()
-
-        pred_logits = fuse_similarities(simm_at, simm_vt, signed=args.exp_d)
-
-        pred_logits = pred_logits * valid_mask
-
-        x_min = (pred_logits.min(-1)[0]).unsqueeze(-1)
-        x_max = (pred_logits.max(-1)[0]).unsqueeze(-1)
-        pred_logits = (pred_logits - x_min) / (x_max - x_min + 1e-8) * valid_mask
-
-
-        before_vote = pred_logits if args.exp_v else None
-        if args.exp_v:
-            pred_logits = peer_support(pred_logits, cfg.TOTAL_BG_CLASS_ID)
+        pred_logits, before_vote, voted, guarded = classification_scores(outputs, cfg.TOTAL_BG_CLASS_ID)
 
         if args.test_strategy_type == 'v1':
             loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
@@ -651,7 +623,8 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
             eve_fscore.update(np.mean(eve), n=1)
             if report_batches is not None:
                 evidence_batches.append(score_evidence(
-                    pred_logits, full_labels, cfg.TOTAL_BG_CLASS_ID, before_vote))
+                    pred_logits, full_labels, cfg.TOTAL_BG_CLASS_ID, before_vote,
+                    voted if args.exp_n else None, guarded if args.exp_path else None))
                 top = pred_logits.topk(2, dim=-1).values
                 report_batches.append((np.asarray(vid_name, dtype=str), pred_logits.argmax(-1).cpu().numpy(),
                                        full_labels.cpu().numpy(), (top[..., 0] - top[..., 1]).cpu().numpy(),
@@ -735,7 +708,11 @@ def compute_seg_eve_fscores_v1(pred_logits, avc_labels, category_labels, bg_flag
 def save_checkpoint(state_dict, top1, task, epoch, seed):
     import datetime
     timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    model_name = f'{args.snapshot_pref}/task_{task}_best_model_{timestamp}.pth.tar'
+    stem = os.path.join(args.snapshot_pref, f'task_{task}_best_model_{timestamp}')
+    model_name = stem + '.pth.tar'
+    # Fast runs can save an extra early checkpoint in the same second as the best.
+    if os.path.exists(model_name):
+        model_name = f'{stem}_epoch{epoch:02d}_{datetime.datetime.now():%f}.pth.tar'
     torch.save(state_dict, model_name)
     print("best model is saved to ", model_name)
 

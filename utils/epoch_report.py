@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 
-def score_evidence(scores, labels, bg, before_vote=None):
+def score_evidence(scores, labels, bg, before_vote=None, voted=None, guarded=None):
     """Small post-prediction summaries, never fed into model or checkpoint selection."""
     scores = scores.detach()
     other = scores.clone()
@@ -18,6 +18,10 @@ def score_evidence(scores, labels, bg, before_vote=None):
     }
     if before_vote is not None:
         result["pre_vote_pred"] = before_vote.argmax(-1).cpu().numpy()
+    if voted is not None:
+        result["atv_pred"] = voted.argmax(-1).cpu().numpy()
+    if guarded is not None:
+        result["atvn_pred"] = guarded.argmax(-1).cpu().numpy()
     return result
 
 
@@ -41,6 +45,7 @@ def diagnostics(pred, truth, bg, split, seg, event):
         "fg_to_bg_pct": pct(pred[fg] == bg),
         "bg_to_fg_pct": pct(pred[~fg] != bg),
         "fg_wrong_class_pct": pct((~correct & (pred != bg))[fg]),
+        "event_videos_hit": int((fg & correct).any(axis=1).sum()),
         "event_videos_all_bg": int(((pred == bg).all(axis=1) & ~pure_bg).sum()),
         "fg_one_second_holes": int(holes.sum()),
         "pure_bg_false_alarm_pct": pct((~correct[pure_bg]).any(axis=1)),
@@ -79,11 +84,19 @@ def save_epoch_report(directory, epoch, batches, meta, bg, total, evidence_batch
     row = {"epoch": epoch, "acc_pct": 100 * acc, "seg_f1_pct": 100 * seg_avg,
            "event_f1_pct": 100 * event_avg, "avg_pct": 100 * ((acc + seg_avg + event_avg) / 3)}
     row.update(diagnostics(pred, truth, bg, split, seg, event))
+    # Preserve the original total change counters. Isolate each additional
+    # stage under the SAME weights, without changing checkpoint selection.
+    def count_changes(prefix, before, after):
+        row[prefix + "_changed"] = int((before != after).sum())
+        row[prefix + "_fixed"] = int(((before != truth) & (after == truth)).sum())
+        row[prefix + "_broken"] = int(((before == truth) & (after != truth)).sum())
+
     if "pre_vote_pred" in extra:
-        before = extra["pre_vote_pred"]
-        row.update(vote_changed=int((before != pred).sum()),
-                   vote_fixed=int(((before != truth) & (pred == truth)).sum()),
-                   vote_broken=int(((before == truth) & (pred != truth)).sum()))
+        count_changes("vote", extra["pre_vote_pred"], pred)
+    if "atv_pred" in extra:
+        count_changes("guard", extra["atv_pred"], extra.get("atvn_pred", pred))
+    if "atvn_pred" in extra:
+        count_changes("path", extra["atvn_pred"], pred)
     with (directory / "epoch_metrics.csv").open("a", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=row)
         if stream.tell() == 0:
