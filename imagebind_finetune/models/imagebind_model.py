@@ -23,7 +23,7 @@ from imagebind_finetune.models.multimodal_preprocessors import (AudioPreprocesso
 from imagebind_finetune.models.transformer import MultiheadAttention, SimpleTransformer
 
 from layers.temporal_av_attn_layer import TemporalAttentionModule, TemporalLinearModule
-from abcd import pool_text, project_prompts
+from abcd import pool_text, project_prompts, prompt_diversity
 
 import pdb
 
@@ -172,6 +172,7 @@ class ImageBindModel(nn.Module):
         fix_prompt_axis=False,
         mask_prompt_padding=False,
         guide_full_fg=False,
+        encoded_diversity=False,
     ):
         super().__init__()
 
@@ -219,6 +220,7 @@ class ImageBindModel(nn.Module):
         self.fix_prompt_axis = fix_prompt_axis
         self.mask_prompt_padding = mask_prompt_padding
         self.guide_full_fg = guide_full_fg
+        self.encoded_diversity = encoded_diversity
         self.manifold_align_flag = manifold_align_flag
         self.manifold_token_num = manifold_token_num
         if self.manifold_align_flag:
@@ -475,14 +477,8 @@ class ImageBindModel(nn.Module):
         if self.manifold_align_flag:
             eot_idx = text_head_inputs['seq_len'] if self.mask_prompt_padding else None
             manifold_prompts = self.manifold_adapter(text_tokens, eot_idx)
-            prompts_batch = manifold_prompts.permute(1, 0, 2) 
-            prompts_norm = F.normalize(prompts_batch, p=2, dim=-1)
-            gram_batch = torch.bmm(prompts_norm, prompts_norm.transpose(1, 2))
-            N = prompts_batch.shape[1]
-            B_size = prompts_batch.shape[0]
-            eye = torch.eye(N, device=prompts_batch.device).unsqueeze(0).expand(B_size, -1, -1)
-            diversity_loss = ((gram_batch - eye) ** 2).sum() / (B_size * N * (N - 1))
-            outputs['aux_loss'] = diversity_loss
+            if not self.encoded_diversity:
+                outputs['aux_loss'] = prompt_diversity(manifold_prompts.permute(1, 0, 2))
 
             outputs['prompts'] = manifold_prompts.permute(1, 0, 2).detach().clone() 
             if 'seq_len' in text_head_inputs:
@@ -506,6 +502,9 @@ class ImageBindModel(nn.Module):
 
         if self.manifold_align_flag:
             N = self.manifold_token_num
+            if self.encoded_diversity and self.training:
+                # The post-transformer layout is [class, token, channel].
+                outputs['aux_loss'] = prompt_diversity(text_tokens[:, :N, :])
             guide, full_fg = project_prompts(
                 text_tokens, N, self.modality_heads[text_modality_key].proj,
                 fix_axis=self.fix_prompt_axis, full_fg=self.guide_full_fg and self.training,
@@ -653,7 +652,8 @@ def imagebind_huge(pretrained=False, spatial_av_attn_layer_ids=([0], [0]), sattn
                     semantic_ablation_a='none',
                     semantic_noise_scale_v=1.0,
                     semantic_noise_scale_a=1.0,
-                    fix_prompt_axis=False, mask_prompt_padding=False, guide_full_fg=False):
+                    fix_prompt_axis=False, mask_prompt_padding=False, guide_full_fg=False,
+                    encoded_diversity=False):
     model = ImageBindModel(
         vision_embed_dim=1280, vision_num_blocks=32, vision_num_heads=16,
         text_embed_dim=1024, text_num_blocks=24, text_num_heads=16,
@@ -672,6 +672,7 @@ def imagebind_huge(pretrained=False, spatial_av_attn_layer_ids=([0], [0]), sattn
         fix_prompt_axis=fix_prompt_axis,
         mask_prompt_padding=mask_prompt_padding,
         guide_full_fg=guide_full_fg,
+        encoded_diversity=encoded_diversity,
     )
 
     def initialize_imagebind_weights(model):

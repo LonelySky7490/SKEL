@@ -9,7 +9,6 @@ import torch.nn.functional as F
 from torch.nn.utils import clip_grad_norm_ 
 from torch.utils.data import DataLoader
 from tensorboardX import SummaryWriter
-from sklearn.cluster import KMeans
 
 from utils.visualizer import check_space_distribution
 import numpy as np
@@ -24,7 +23,8 @@ from einops import rearrange, repeat, reduce
 from dataloader import OVAVE_Dataset
 from config import cfg
 from abcd import (full_foreground_pull, fuse_similarities, hard_two_cross_entropy,
-                  training_schedule, vote_stages, boundary_margin, foreground_av_contrast)
+                  training_schedule, vote_stages, boundary_margin, foreground_av_contrast,
+                  center_features, masked_teacher, superclass_members)
 import pdb
 
 parser.add_argument('--num_clusters', type=int, default=20, help='Number of clusters for KMeans')
@@ -55,7 +55,17 @@ round_four.add_argument('--exp_edge', action='store_true', help='Train on the tw
 round_four.add_argument('--exp_student', action='store_true', help='Share classification loss with the student')
 round_four.add_argument('--exp_path', action='store_true', help='Use single-class temporal path support')
 
+round_five = parser.add_mutually_exclusive_group()
+round_five.add_argument('--exp_encoded_div', action='store_true', help='Compute prompt diversity after text encoding')
+round_five.add_argument('--exp_fg_clusters', action='store_true', help='Exclude the background text from K-Means')
+round_five.add_argument('--exp_student_cl', action='store_true', help='Align temporal student features to centers')
+round_five.add_argument('--exp_teacher_mask', action='store_true', help='Limit teacher residuals to retained foreground queries')
+
 args = get_and_save_args(parser)
+if args.exp_encoded_div or args.exp_fg_clusters or args.exp_student_cl or args.exp_teacher_mask:
+    if not (args.exp_a and args.exp_t) or args.disable_cluster_module or any((
+            args.exp_b, args.exp_c, args.exp_d, args.exp_h, args.exp_lr, args.exp_v, args.exp_x)):
+        parser.error("Round five requires AT with the cluster module and no other interventions")
 if args.exp_n and not args.exp_v:
     parser.error("--exp_n requires --exp_v")
 if (args.exp_edge or args.exp_student or args.exp_path) and not args.exp_n:
@@ -162,21 +172,18 @@ def run_text_clustering(model, train_dataloader, n_clusters=20):
 
     if text_feats_norm is None: return None, None
 
-    feats_np = text_feats_norm.cpu().numpy()
-    real_k = min(n_clusters, len(feats_np))
-    kmeans = KMeans(n_clusters=real_k, init='k-means++', n_init=10, random_state=42)
-    labels = kmeans.fit_predict(feats_np)
-
-    unique_labels = sorted(list(set(labels)))
-    logger.info(f"  > Found {len(unique_labels)} clusters.")
+    excluded = cfg.TRAIN_BG_CLASS_ID if args.exp_fg_clusters else None
+    members = superclass_members(text_feats_norm, n_clusters, excluded)
+    if args.exp_fg_clusters:
+        logger.info(f"ATFG: excluded background ID {excluded} from clustering only")
+    logger.info(f"  > Found {len(members)} clusters.")
 
     current_cluster_bank = {}
     current_index_to_cluster = {}
 
     logger.info(f"\n{'-' * 30} Cluster Semantic Report {'-' * 30}")
     with torch.no_grad():
-        for lbl in unique_labels:
-            indices = np.where(labels == lbl)[0]
+        for lbl, indices in members.items():
             indices_list = indices.tolist()
             content_str = ""
             if class_names is not None:
@@ -229,6 +236,7 @@ def main():
         fix_prompt_axis=args.exp_a,
         mask_prompt_padding=args.exp_b,
         guide_full_fg=args.exp_c,
+        encoded_diversity=args.exp_encoded_div,
     )
     mainModel.to(device)
 
@@ -399,6 +407,14 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
 
         embeddings = model(inputs)
 
+        if args.exp_teacher_mask and has_bank:
+            # A zero center at t does not prevent attention to another time.
+            # Gate the teacher before classification, prompt guidance and KD.
+            embeddings['vision'] = masked_teacher(
+                embeddings['vision_student'], embeddings['vision'], valid_cl_mask_v, keep_center_mask_v)
+            embeddings['audio'] = masked_teacher(
+                embeddings['audio_student'], embeddings['audio'], valid_cl_mask_a, keep_center_mask_a)
+
         pred_logits, _, _, _ = classification_scores(embeddings, cfg.TRAIN_BG_CLASS_ID)
         if torch.sum(pred_logits.isnan()) > 0: continue
 
@@ -474,20 +490,20 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         loss_cl_v = torch.tensor(0.0).cuda()
         loss_cl_a = torch.tensor(0.0).cuda()
 
-        if has_bank and (valid_cl_mask_v.sum() > 0) and ('video_features_for_cl' in embeddings):
+        if has_bank and valid_cl_mask_v.any():
+            # Both modalities share the same valid foreground positions.
+            # Center dropout only affects the teacher, not the center loss.
+            vid_feats, aud_feats = center_features(embeddings, args.exp_student_cl)
             projector_v = model.cluster_proj if hasattr(model, 'cluster_proj') else model.module.cluster_proj
             gt_proj_centers_v = projector_v(gt_centers_tensor_v)
             gt_proj_centers_v = F.normalize(gt_proj_centers_v, dim=-1)
-            vid_feats = embeddings['video_features_for_cl']
             diff_v = (vid_feats - gt_proj_centers_v).pow(2).sum(dim=-1)
             loss_cl_v = 0.5 * (diff_v * valid_cl_mask_v).sum() / (valid_cl_mask_v.sum() + 1e-8)
 
-        if has_bank and (valid_cl_mask_a.sum() > 0) and ('audio_features_for_cl' in embeddings):
             projector_a = model.audio_cluster_proj if hasattr(model,
                                                               'audio_cluster_proj') else model.module.audio_cluster_proj
             gt_proj_centers_a = projector_a(gt_centers_tensor_a)
             gt_proj_centers_a = F.normalize(gt_proj_centers_a, dim=-1)
-            aud_feats = embeddings['audio_features_for_cl']
             diff_a = (aud_feats - gt_proj_centers_a).pow(2).sum(dim=-1)
             loss_cl_a = 0.5 * (diff_a * valid_cl_mask_a).sum() / (valid_cl_mask_a.sum() + 1e-8)
 

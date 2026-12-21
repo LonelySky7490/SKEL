@@ -20,7 +20,7 @@ class FourthRound(unittest.TestCase):
     def test_queue_one_change_per_group(self):
         variants = {"ATVN": [], "ATVNE": ["--exp_edge"], "ATVNS": ["--exp_student"],
                     "ATVNP": ["--exp_path"]}
-        with patch.object(sys, "argv", ["runner"]):
+        with patch.object(sys, "argv", ["runner", *variants]):
             args = runner.parse_args()
         self.assertEqual(args.groups, list(variants))
         self.assertEqual((args.gpus, args.seed, args.epochs, args.batch_size), (1, 54321, 5, 32))

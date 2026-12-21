@@ -28,7 +28,13 @@ ROUND_FOUR = {
     "ATVNS": ("--exp_student",),
     "ATVNP": ("--exp_path",),
 }
-DEFAULT_GROUPS = tuple(ROUND_FOUR)
+ROUND_FIVE = {
+    "ATDIV": "--exp_encoded_div",
+    "ATFG": "--exp_fg_clusters",
+    "ATCL": "--exp_student_cl",
+    "ATMASK": "--exp_teacher_mask",
+}
+DEFAULT_GROUPS = tuple(ROUND_FIVE)
 ROUND_TWO = ("AT", "AH", "ATH", "AC")
 METRICS = ("acc_pct", "seg_f1_pct", "event_f1_pct")
 FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
@@ -37,11 +43,11 @@ FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
 
 def group_name(text):
     name = text.upper()
-    if name == "BASE" or name in ROUND_FOUR or name in ROUND_THREE or name in ROUND_TWO:
+    if name in ROUND_FIVE or name == "BASE" or name in ROUND_FOUR or name in ROUND_THREE or name in ROUND_TWO:
         return name
     if not name or len(set(name)) != len(name) or set(name) - set("ABCD"):
         raise argparse.ArgumentTypeError(
-            "Use ATVN, ATVNE, ATVNS, ATVNP, ATC10, ATLR, ATV, ATX, AT, AH, ATH, AC, "
+            "Use ATDIV, ATFG, ATCL, ATMASK, ATVN, ATVNE, ATVNS, ATVNP, ATC10, ATLR, ATV, ATX, AT, AH, ATH, AC, "
             "BASE or a first-round ABCD combination")
     return "".join(sorted(name))
 
@@ -49,7 +55,7 @@ def group_name(text):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("groups", nargs="*", type=group_name, default=list(DEFAULT_GROUPS),
-                        help="default: ATVN ATVNE ATVNS ATVNP. Previous groups still work explicitly.")
+                        help="default: ATDIV ATFG ATCL ATMASK. Previous groups still work explicitly.")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=54321)
     parser.add_argument("--gpus", type=int, choices=(1, 2), default=1,
@@ -84,7 +90,9 @@ def select_devices(visible, count):
 
 
 def build_command(group, directory, args):
-    if group in ROUND_FOUR:
+    if group in ROUND_FIVE:
+        flags = ["--exp_a", "--exp_t", ROUND_FIVE[group]]
+    elif group in ROUND_FOUR:
         flags = ["--exp_a", "--exp_t", "--exp_v", "--exp_n", *ROUND_FOUR[group]]
     elif group in ROUND_THREE:
         flags = ["--exp_a", "--exp_t", *ROUND_THREE[group]]
@@ -238,6 +246,8 @@ def main():
     print(f"Independent GPU slots: {', '.join(devices)}. Batch per experiment: {args.batch_size}.")
     if "ATLR" in args.groups and args.epochs <= 3:
         print("ATLR only changes the learning rate from epoch 4. This run is equivalent to AT.")
+    if args.epochs == 1 and set(args.groups).intersection(("ATFG", "ATCL", "ATMASK")):
+        print("ATFG, ATCL and ATMASK need epoch 2 for the center bank to affect training.")
     if args.dry_run:
         for i, (group, cmd) in enumerate(commands.items()):
             slot = (f"GPU {devices[i % len(devices)]}" if i < len(devices) or len(devices) == 1

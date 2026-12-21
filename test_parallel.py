@@ -92,7 +92,7 @@ def empty(n, device):
             env = dict(os.environ, PYTHON=sys.executable, CUDA_VISIBLE_DEVICES="3,5",
                        SKEL_DATA_DIR=tmp, SKEL_IMAGEBIND=str(weights),
                        OVERLAP_TEST="yes" if count == 2 else "", FAIL_ATVNE="yes" if fail else "")
-            cmd = ["bash", str(root / "run_abcd.sh")]
+            cmd = ["bash", str(root / "run_abcd.sh"), *runner.ROUND_FOUR]
             if count == 2:
                 cmd += ["--gpus", "2"]
             result = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=25)

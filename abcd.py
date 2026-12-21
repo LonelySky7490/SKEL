@@ -4,6 +4,45 @@ import torch
 import torch.nn.functional as F
 
 
+def prompt_diversity(tokens):
+    """Eq. (5)-(6) on [classes, prompt positions, channels] only."""
+    classes, count, _ = tokens.shape
+    normalized = F.normalize(tokens, p=2, dim=-1)
+    gram = torch.bmm(normalized, normalized.transpose(1, 2))
+    eye = torch.eye(count, device=tokens.device).expand(classes, -1, -1)
+    return ((gram - eye) ** 2).sum() / (classes * count * (count - 1))
+
+
+def superclass_members(text_features, n_clusters, exclude_id=None):
+    """Return original class IDs per cluster, even if one text was left out."""
+    from sklearn.cluster import KMeans
+    import numpy as np
+
+    features = text_features.detach().cpu().numpy()
+    class_ids = np.arange(len(features))
+    if exclude_id is not None:
+        class_ids = class_ids[class_ids != exclude_id]
+        features = features[class_ids]
+    kmeans = KMeans(n_clusters=min(n_clusters, len(features)), init="k-means++",
+                    n_init=10, random_state=42)
+    labels = kmeans.fit_predict(features)
+    return {label: class_ids[labels == label] for label in np.unique(labels)}
+
+
+def center_features(embeddings, student=False):
+    """Choose the two representations aligned to projected centers in Eq. (12)."""
+    if student:
+        return (F.normalize(embeddings["vision_student"], dim=-1),
+                F.normalize(embeddings["audio_student"], dim=-1))
+    return embeddings["video_features_for_cl"], embeddings["audio_features_for_cl"]
+
+
+def masked_teacher(student, teacher, valid_center, keep_sample):
+    """Keep the Eq. (15) residual only at queries with a retained center."""
+    active = valid_center.bool() & keep_sample[:, None]
+    return torch.where(active.unsqueeze(-1), teacher, student)
+
+
 def project_prompts(tokens, count, projector, *, fix_axis=False, full_fg=False):
     """A changes the existing guide. C needs class-aligned prompts for its own loss."""
     # post_transformer_layer has already returned [classes, sequence, channels].

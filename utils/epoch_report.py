@@ -61,6 +61,13 @@ def diagnostics(pred, truth, bg, split, seg, event):
     row["event_videos_event_f1_pct"] = pct(event[~pure_bg])
     for name, flag in (("seen", "close"), ("unseen", "open")):
         selected = split == flag
+        # Evaluate SKEL's foreground/background hypothesis separately for
+        # each split. Only ground-truth foreground seconds enter the first two.
+        positive = selected[:, None] & fg
+        negative = selected[:, None] & ~fg
+        row[name + "_fg_to_bg_pct"] = pct(pred[positive] == bg)
+        row[name + "_fg_correct_pct"] = pct(correct[positive])
+        row[name + "_bg_to_fg_pct"] = pct(pred[negative] != bg)
         for key, values in (("acc", acc), ("seg_f1", seg), ("event_f1", event),
                             ("avg", (acc + seg + event) / 3)):
             row[f"{name}_{key}_pct"] = pct(values[selected])
