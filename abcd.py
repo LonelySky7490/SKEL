@@ -87,6 +87,19 @@ def fuse_similarities(audio, vision, signed=False):
     return torch.sqrt(F.relu(audio * vision))
 
 
+def scaled_event_cross_entropy(scores, labels, bg_id, *, scale=1.0, pure_bg_weight=1.0):
+    """Training only. Scores are [B,T,C] after SKEL normalization, labels are [B,T]."""
+    logits = scores.transpose(1, 2) * scale
+    if pure_bg_weight == 1.0:
+        return F.cross_entropy(logits, labels) / scale
+
+    # A real pause in a clip with any foreground keeps full weight.
+    pure_bg = labels.eq(bg_id).all(dim=1, keepdim=True)
+    ce = F.cross_entropy(logits, labels, reduction="none")
+    weights = torch.ones_like(ce).masked_fill(pure_bg, pure_bg_weight)
+    return (weights * ce).sum() / (scale * weights.sum())
+
+
 def hard_two_cross_entropy(logits, labels):
     """H: reweight the two hardest seconds in all-foreground or all-background clips."""
     # logits [B,10,C], labels [B,10]. Rank by competitor margin, not by CE.

@@ -24,7 +24,7 @@ from dataloader import OVAVE_Dataset
 from config import cfg
 from abcd import (full_foreground_pull, fuse_similarities, hard_two_cross_entropy,
                   training_schedule, vote_stages, boundary_margin, foreground_av_contrast,
-                  center_features, masked_teacher, superclass_members)
+                  center_features, masked_teacher, superclass_members, scaled_event_cross_entropy)
 import pdb
 
 parser.add_argument('--num_clusters', type=int, default=20, help='Number of clusters for KMeans')
@@ -61,7 +61,17 @@ round_five.add_argument('--exp_fg_clusters', action='store_true', help='Exclude 
 round_five.add_argument('--exp_student_cl', action='store_true', help='Align temporal student features to centers')
 round_five.add_argument('--exp_teacher_mask', action='store_true', help='Limit teacher residuals to retained foreground queries')
 
+parser.add_argument('--train_ce_scale', type=float, default=1.0, choices=(1.0, 4.0),
+                    help='Training classification term only: CE(scale * scores, labels) / scale')
+parser.add_argument('--pure_bg_weight', type=float, default=1.0, choices=(1.0, 0.75),
+                    help='Relative classification weight for entirely background training videos')
+
 args = get_and_save_args(parser)
+adjust_ce = args.train_ce_scale != 1.0 or args.pure_bg_weight != 1.0
+interventions = {key for key, enabled in vars(args).items() if key.startswith('exp_') and enabled}
+at_only = interventions == {'exp_a', 'exp_t'} and not args.disable_cluster_module
+if adjust_ce and not at_only:
+    parser.error("Round six training adjustments require only --exp_a --exp_t and the cluster module")
 if args.exp_encoded_div or args.exp_fg_clusters or args.exp_student_cl or args.exp_teacher_mask:
     if not (args.exp_a and args.exp_t) or args.disable_cluster_module or any((
             args.exp_b, args.exp_c, args.exp_d, args.exp_h, args.exp_lr, args.exp_v, args.exp_x)):
@@ -420,8 +430,13 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
 
         if args.exp_h:
             loss = hard_two_cross_entropy(pred_logits, full_labels)
+        elif adjust_ce:
+            loss = scaled_event_cross_entropy(
+                pred_logits, full_labels, cfg.TRAIN_BG_CLASS_ID,
+                scale=args.train_ce_scale, pure_bg_weight=args.pure_bg_weight)
         else:
             loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
+        event_ce = loss.detach()
 
         if args.exp_edge:
             edge_loss = boundary_margin(pred_logits, full_labels, cfg.TRAIN_BG_CLASS_ID)
@@ -433,11 +448,13 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
             student_ce = criterion_event(student_logits.transpose(1, 2), full_labels)
             loss = 0.8 * loss + 0.2 * student_ce
 
-        loss = loss + 124.6268 * embeddings.get('aux_loss', torch.tensor(0.0).cuda())
+        diversity_term = 124.6268 * embeddings.get('aux_loss', torch.tensor(0.0).cuda())
+        loss = loss + diversity_term
 
         all_class_prompts = embeddings.get('prompts_proj', None)
         if all_class_prompts is None: all_class_prompts = embeddings.get('prompts', None)
 
+        guide_term = None
         if all_class_prompts is not None:
             selected_prompts = all_class_prompts[category_labels]
             bg_id = cfg.TRAIN_BG_CLASS_ID
@@ -485,7 +502,8 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
                 guide_loss = guide_loss + args.full_fg_weight * full_foreground_pull(
                     embeddings['full_fg_prompts'], category_labels, fg_mask, bg_id, v_fg_avg, a_fg_avg
                 )
-            loss = loss + 0.1071 * guide_loss
+            guide_term = 0.1071 * guide_loss
+            loss = loss + guide_term
 
         loss_cl_v = torch.tensor(0.0).cuda()
         loss_cl_a = torch.tensor(0.0).cuda()
@@ -508,7 +526,8 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
             loss_cl_a = 0.5 * (diff_a * valid_cl_mask_a).sum() / (valid_cl_mask_a.sum() + 1e-8)
 
         loss_cl = loss_cl_v + loss_cl_a
-        loss = loss + 0.3318 * loss_cl
+        center_term = 0.3318 * loss_cl
+        loss = loss + center_term
 
         loss_kd_v = F.mse_loss(embeddings['vision_student'], embeddings['vision'].detach())
         loss_kd_a = F.mse_loss(embeddings['audio_student'], embeddings['audio'].detach())
@@ -542,6 +561,23 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         end_time = time.time()
 
         if n_iter % args.print_iter_freq == 0:
+            if at_only:
+                # Reuse the same forward pass. No second model call or change to training RNG.
+                with torch.no_grad():
+                    bg = cfg.TRAIN_BG_CLASS_ID
+                    fg = full_labels.ne(bg)
+                    student_scores = (classification_scores(embeddings, bg, student=True)[0]
+                                      if has_bank else pred_logits.detach())
+                    teacher_miss = (pred_logits.argmax(-1).eq(bg) & fg).sum().item()
+                    student_miss = (student_scores.argmax(-1).eq(bg) & fg).sum().item()
+                    fg_count = fg.sum().item()
+                    guide_value = guide_term.item() if guide_term is not None else 0.0
+                logger.info(
+                    f"Train terms [{epoch}][{n_iter}] CE={event_ce.item():.6f} "
+                    f"div={diversity_term.item():.6f} guide={guide_value:.6f} "
+                    f"center={center_term.item():.6f} KD={loss_kd.item():.6f} "
+                    f"pure_bg={(~fg.any(dim=1)).sum().item()}/{bs} "
+                    f"teacher_fg_to_bg={teacher_miss}/{fg_count} student_fg_to_bg={student_miss}/{fg_count}")
             if args.exp_edge:
                 logger.info(f"Boundary margin loss (before weight): {edge_loss.item():.5f}")
             if args.exp_student and has_bank:

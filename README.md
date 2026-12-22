@@ -1,17 +1,19 @@
-# SKEL 6.3astra · 第五轮单卡实验
+# SKEL 6.3astra · 第六轮单卡实验
 
-**在原服务器环境中执行 `bash run_abcd.sh`，依次训练 ATDIV → ATFG → ATCL → ATMASK。** 每组从同一份 ImageBind Huge 预训练权重独立开始。默认单卡、每组 5 个 epoch，一共 20 个 epoch。每组只在 AT 上改变一处训练细节。
+**在原服务器环境中运行 `bash run_abcd.sh`，单卡依次训练 AT → AT-S4 → AT-BG → AT-S4-BG。** 每组独立启动，从同一份 ImageBind Huge 预训练权重开始，种子均为 54321。每组 5 个 epoch，合计 20 个。
 
-四组都保留按类别取提示词的 A 和时间距离偏置 T。训练和推理均关闭 V、N、P。评测沿用 AT 的学生特征与类别文本相似度，直接逐秒分类。没有额外网络、额外推理步骤或新损失项。
+本轮把 AT 放在第一组作为同批对照。其余三组只改训练分类损失。四组都保留按类别取提示词的 A 和时间距离偏置 T，关闭 V、N、P 与第五轮的四个开关。评测仍用学生特征直接逐秒分类。
 
-| 顺序 | 单独运行 | 论文位置 | 唯一改动 |
+| 方案 | 单独训练 | 归一化后分类得分的尺度 s | 纯背景视频的相对权重 |
 |---|---|---|---|
-| 1 | `bash run_abcd.sh ATDIV` | PSE，式（5）–（6） | 在文本编码后计算提示词多样性损失 |
-| 2 | `bash run_abcd.sh ATFG` | SSCL，式（10）–（11） | K-Means 只使用 46 个训练前景类，分类仍保留背景 |
-| 3 | `bash run_abcd.sh ATCL` | SSCL，式（12） | 用时序学生特征计算原中心损失 |
-| 4 | `bash run_abcd.sh ATMASK` | TSLS，式（13）–（16） | 仅在保留中心的前景位置注入教师增量 |
+| A · 同批对照 | `bash run_abcd.sh AT` | 1 | 1 |
+| B · 只改尺度 | `bash run_abcd.sh AT-S4` | 4 | 1 |
+| C · 只改权重 | `bash run_abcd.sh AT-BG` | 1 | 0.75 |
+| D · 两项组合 | `bash run_abcd.sh AT-S4-BG` | 4 | 0.75 |
 
-[第五轮设计、对照和判读](ROUND5.md) · [第四轮存档](ROUND4.md) · [第三轮存档](ROUND3.md) · [队列](run_experiments.py) · [训练入口](train.py)
+**单跑请使用表内完整组名。** 命令中的裸字母 `A`、`B`、`C`、`D` 仍会启动第一轮历史实验。
+
+[第六轮设计与判读](ROUND6.md) · [第五轮存档](ROUND5.md) · [第四轮存档](ROUND4.md) · [第三轮存档](ROUND3.md) · [队列](run_experiments.py) · [训练入口](train.py)
 
 ## 服务器启动
 
@@ -39,12 +41,12 @@ bash run_abcd.sh --check
 bash run_abcd.sh
 ```
 
-第一条预览四条命令。第二条检查依赖、数据目录、权重路径和 CUDA 分配，不读取整个数据集或加载完整权重。第三条开始训练。预览时确认队列为 `ATDIV -> ATFG -> ATCL -> ATMASK`，只有一个 GPU 位置，每条命令有 `--exp_a --exp_t` 和一个新开关。
+第一条预览四条命令。第二条检查依赖、数据目录、权重路径和 CUDA 分配，不读取整个数据集或加载完整权重。第三条开始训练。预览时确认队列为 `AT -> AT-S4 -> AT-BG -> AT-S4-BG`，四条命令使用同一张卡，均有 `--exp_a --exp_t`。
 
 需要退出终端时，可用下面的后台命令代替第三条，避免重复启动。
 
 ```bash
-log="round5_$(date +%Y%m%d_%H%M%S).log"
+log="round6_$(date +%Y%m%d_%H%M%S).log"
 nohup bash run_abcd.sh > "$log" 2>&1 &
 echo "PID=$! LOG=$log"
 tail -f "$log"
@@ -55,10 +57,9 @@ tail -f "$log"
 ### 单独训练与历史对照
 
 ```bash
-bash run_abcd.sh ATCL                  # 单跑第三组
-bash run_abcd.sh ATFG ATMASK           # 按给定顺序补跑两组
-bash run_abcd.sh AT                    # 单独重跑本轮共同对照
-bash run_abcd.sh ATCL --seed 54322     # 单独更换种子
+bash run_abcd.sh AT-S4                 # 单跑本轮第二组
+bash run_abcd.sh AT-BG AT-S4-BG        # 按给定顺序补跑本轮后两组
+bash run_abcd.sh ATDIV ATFG ATCL ATMASK  # 第五轮
 bash run_abcd.sh ATVN ATVNE ATVNS ATVNP  # 第四轮
 bash run_abcd.sh ATC10 ATLR ATV ATX    # 第三轮
 bash run_abcd.sh AT AH ATH AC          # 第二轮
@@ -66,9 +67,9 @@ bash run_abcd.sh A B C D               # 第一轮
 bash run_abcd.sh BASE                  # 原始设置
 ```
 
-默认不附加 AT 对照或额外种子。旧版多卡独立队列仍可显式用 `--gpus 2` 启用。原仓库 `run.sh` 保持不变。
+指定组名时只训练所列各组。直接运行 `bash run_abcd.sh` 会在单卡上依次跑完表中四组。原仓库 `run.sh` 保持不变。
 
-四组沿用种子 54321、K-Means 随机状态 42、Adam 初始学习率 2e-5、批大小 32、梯度裁剪 0.8、K=10、中心丢弃率 0.7、M=4。默认 5 轮内学习率不变。论文原文写的是 10 轮，本次继续使用前几轮实验的 5 轮预算。ATFG、ATCL 和 ATMASK 从第 2 轮开始影响梯度，第 1 轮结束后才有可用中心。`--epochs 1` 只能检查启动流程。
+四组沿用种子 54321、K-Means 随机状态 42、Adam 初始学习率 2e-5、训练与评测批大小 32、梯度裁剪 0.8、K=10、中心丢弃率 0.7、M=4。默认 5 轮内学习率不变。每轮评测一次，沿用原训练和选轮设置。
 
 ## 输出与复测
 
@@ -78,16 +79,16 @@ bash run_abcd.sh BASE                  # 原始设置
 |---|---|
 | `plan.json` | 各组完整命令、路径、GPU 分配 |
 | `summary.csv` | 退出状态、最佳轮次、百分制 Avg 和对应分项、权重文件名 |
-| 各组 `console.log`、`result.json` | 训练日志和未舍入最佳结果（0–1） |
+| 各组 `console.log`、`result.json` | 训练日志含 `Train terms` 分项损失、师生漏判计数，JSON 保存未舍入的最佳结果（0–1） |
 | 各组 `epoch_metrics.csv` | 逐轮总分、Seen / Unseen、前景漏判、背景误报等 |
 | 各组 `predictions_01.npz` 等 | 视频 ID、类别划分、逐秒预测和真值、分数差及 F1 |
 
 评测继续使用 `total` 和 `v1`，每轮按测试集 Acc、Segment F1、Event F1 的均值选最佳权重。前两轮可能额外保存权重，请按 `summary.csv` 取对应文件。汇报时注明选轮方式，建议同时看固定末轮。回传 CSV、JSON、日志和 NPZ 即可，权重留在服务器。
 
-四组新改动都只作用于训练。复测任一第五轮权重时使用共同的 AT 开关。将下面的 `ckpt` 换成实际文件。
+四组使用同一条复测命令，只传共同的 AT 开关。将下面的 `ckpt` 换成对应目录中 `summary.csv` 记录的权重路径。若训练时通过命令行传入数据和预训练权重路径，复测前将它们分别导出为 `SKEL_DATA_DIR` 和 `SKEL_IMAGEBIND`。
 
 ```bash
-ckpt="ExpResults/ABCD_时间戳/ATCL/实际文件名.pth.tar"
+ckpt="ExpResults/ABCD_时间戳/AT-S4-BG/实际文件名.pth.tar"
 python train.py --evaluate --resume "$ckpt" --snapshot_pref "$(dirname "$ckpt")/" \
   --seed 54321 --model fine_tune_baseline_v1_train_fully \
   --train_batch_size 32 --val_batch_size 32 --test_batch_size 32 \
@@ -96,7 +97,7 @@ python train.py --evaluate --resume "$ckpt" --snapshot_pref "$(dirname "$ckpt")/
   --exp_a --exp_t
 ```
 
-复测沿用原环境和数据路径，日志写入权重目录。旧版第四轮权重的推理开关见 [第四轮文档](ROUND4.md)。开发测试可运行 `python -m unittest -v test_abcd test_round3 test_round4 test_parallel test_round5`。
+复测沿用原环境和数据路径，日志写入权重目录。旧版第四轮权重的推理开关见 [第四轮文档](ROUND4.md)。开发测试可运行 `python -m unittest -v test_abcd test_round3 test_round4 test_parallel test_round5 test_round6`。
 
 ---
 

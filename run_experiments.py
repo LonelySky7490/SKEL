@@ -34,7 +34,13 @@ ROUND_FIVE = {
     "ATCL": "--exp_student_cl",
     "ATMASK": "--exp_teacher_mask",
 }
-DEFAULT_GROUPS = tuple(ROUND_FIVE)
+ROUND_SIX = {
+    "AT": (),
+    "AT-S4": ("--train_ce_scale", "4"),
+    "AT-BG": ("--pure_bg_weight", "0.75"),
+    "AT-S4-BG": ("--train_ce_scale", "4", "--pure_bg_weight", "0.75"),
+}
+DEFAULT_GROUPS = tuple(ROUND_SIX)
 ROUND_TWO = ("AT", "AH", "ATH", "AC")
 METRICS = ("acc_pct", "seg_f1_pct", "event_f1_pct")
 FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
@@ -43,11 +49,13 @@ FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
 
 def group_name(text):
     name = text.upper()
-    if name in ROUND_FIVE or name == "BASE" or name in ROUND_FOUR or name in ROUND_THREE or name in ROUND_TWO:
+    if name == "BASE" or any(name in groups for groups in
+                              (ROUND_SIX, ROUND_FIVE, ROUND_FOUR, ROUND_THREE, ROUND_TWO)):
         return name
     if not name or len(set(name)) != len(name) or set(name) - set("ABCD"):
         raise argparse.ArgumentTypeError(
-            "Use ATDIV, ATFG, ATCL, ATMASK, ATVN, ATVNE, ATVNS, ATVNP, ATC10, ATLR, ATV, ATX, AT, AH, ATH, AC, "
+            "Use AT, AT-S4, AT-BG, AT-S4-BG, ATDIV, ATFG, ATCL, ATMASK, "
+            "ATVN, ATVNE, ATVNS, ATVNP, ATC10, ATLR, ATV, ATX, AH, ATH, AC, "
             "BASE or a first-round ABCD combination")
     return "".join(sorted(name))
 
@@ -55,7 +63,7 @@ def group_name(text):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("groups", nargs="*", type=group_name, default=list(DEFAULT_GROUPS),
-                        help="default: ATDIV ATFG ATCL ATMASK. Previous groups still work explicitly.")
+                        help="default: " + " ".join(DEFAULT_GROUPS) + ". Previous groups still work explicitly.")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=54321)
     parser.add_argument("--gpus", type=int, choices=(1, 2), default=1,
@@ -90,7 +98,9 @@ def select_devices(visible, count):
 
 
 def build_command(group, directory, args):
-    if group in ROUND_FIVE:
+    if group in ROUND_SIX:
+        flags = ["--exp_a", "--exp_t", *ROUND_SIX[group]]
+    elif group in ROUND_FIVE:
         flags = ["--exp_a", "--exp_t", ROUND_FIVE[group]]
     elif group in ROUND_FOUR:
         flags = ["--exp_a", "--exp_t", "--exp_v", "--exp_n", *ROUND_FOUR[group]]

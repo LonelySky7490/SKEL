@@ -25,7 +25,7 @@ GROUPS = {"ATDIV": "--exp_encoded_div", "ATFG": "--exp_fg_clusters",
 
 class FifthRound(unittest.TestCase):
     def test_only_one_change_from_at(self):
-        with patch.object(sys, "argv", ["runner"]):
+        with patch.object(sys, "argv", ["runner", *GROUPS]):
             opts = runner.parse_args()
         self.assertEqual(opts.groups, list(GROUPS))
         self.assertEqual((opts.seed, opts.epochs, opts.batch_size, opts.gpus), (54321, 5, 32, 1))
@@ -38,7 +38,7 @@ class FifthRound(unittest.TestCase):
             self.assertEqual(one.groups, [group])
             self.assertEqual(runner.build_command(group, target, one), at + [flag])
 
-    def test_default_shell_queue_is_serial(self):
+    def test_fifth_round_explicit_shell_queue_is_serial(self):
         with tempfile.TemporaryDirectory(prefix="skel five ") as tmp:
             root = Path(tmp)
             for file in ("run_abcd.sh", "run_experiments.py"):
@@ -69,7 +69,7 @@ Path('busy').unlink()
 """)
             env = dict(os.environ, PYTHON=sys.executable, SKEL_DATA_DIR=tmp,
                        SKEL_IMAGEBIND=str(root / "weights"), CUDA_VISIBLE_DEVICES="3,5")
-            proc = subprocess.run(["bash", "run_abcd.sh"], cwd=tmp, env=env,
+            proc = subprocess.run(["bash", "run_abcd.sh", *GROUPS], cwd=tmp, env=env,
                                   capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             folder, = (root / "ExpResults").glob("ABCD_*")
