@@ -49,7 +49,7 @@ class MultiHeadAttention(nn.Module):
         self.alpha = nn.Parameter(torch.FloatTensor([0]))
 
 
-    def forward(self, query, key, value, mask=None, adj=None):
+    def forward(self, query, key, value, mask=None, adj=None, *, attention_logits=None):
         # query, key, value: [bs, 10, 1024]
         bs = query.shape[0]
         Q = self.q(query).view(bs, -1, self.n_heads, self.dim_k // self.n_heads).transpose(1, 2) # [bs, 10, h, dim_k/h] -> [bs, h, 10, dim_k/h]
@@ -61,6 +61,11 @@ class MultiHeadAttention(nn.Module):
         else:
             g_map = torch.matmul(Q, K.transpose(-2, -1)) * self.norm_fact # [bs, h, 10, 10]
         
+        # The auxiliary loss uses the very same pre-softmax scores, including T.
+        # Never store a batch's graph on the module or change the attention output.
+        if self.training and attention_logits is not None:
+            attention_logits.append(g_map)
+
         if mask is not None:
             l_map = g_map.clone()
             l_map = l_map.masked_fill_(mask.data.eq(0), -1e9)
@@ -133,7 +138,7 @@ class TransformerEncoder(nn.Module):
         self.use_adj_in_attn = use_adj_in_attn
         self.use_mask_in_attn = use_mask_in_attn
 
-    def forward(self, q, k, v):
+    def forward(self, q, k, v, *, attention_logits=None):
         # q, k, v: [bs, 10, 1024] 
         adj = None
         if self.use_adj_in_attn:
@@ -142,7 +147,7 @@ class TransformerEncoder(nn.Module):
         if self.use_mask_in_attn:
             mask = self.get_mask(self.win_size, q.shape[1], q.shape[0])
         # Multi-Head Attention, post-LayerNorm is used.
-        x = q + self.self_attn(q, k, v, mask, adj) # [bs, 10, d_model]
+        x = q + self.self_attn(q, k, v, mask, adj, attention_logits=attention_logits)
         x = self.norm1(x) # [bs, 10, d_model]
 
         # Feed-Forward Network, post-LayerNorm is used.
@@ -214,11 +219,11 @@ class TemporalAttentionModule(nn.Module):
         # self.alpha_v = nn.Parameter(torch.FloatTensor([0.]))
         
 
-    def forward(self, a_tokens, v_tokens):
+    def forward(self, a_tokens, v_tokens, *, attention_logits=None):
 
         # ori_a, ori_v = a_tokens, v_tokens
         for blk_id, blk in enumerate(self.a_sa_blocks):
-            a_tokens = blk(a_tokens, a_tokens, a_tokens)
+            a_tokens = blk(a_tokens, a_tokens, a_tokens, attention_logits=attention_logits)
         a_sa_tokens = a_tokens
         
         # a_tokens = ori_a
@@ -228,7 +233,7 @@ class TemporalAttentionModule(nn.Module):
 
 
         for blk_id, blk in enumerate(self.v_sa_blocks):
-            v_tokens = blk(v_tokens, v_tokens, v_tokens)
+            v_tokens = blk(v_tokens, v_tokens, v_tokens, attention_logits=attention_logits)
         v_sa_tokens = v_tokens
 
         # v_tokens = ori_v

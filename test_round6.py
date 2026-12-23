@@ -22,8 +22,8 @@ EXTRAS = {
 
 
 class RoundSixQueue(unittest.TestCase):
-    def test_independent_commands_match_default_queue(self):
-        with patch.object(sys, "argv", ["runner"]):
+    def test_independent_commands_match_explicit_queue(self):
+        with patch.object(sys, "argv", ["runner", *EXTRAS]):
             opts = runner.parse_args()
         self.assertEqual(opts.groups, list(EXTRAS))
         self.assertEqual((opts.gpus, opts.seed, opts.epochs, opts.batch_size), (1, 54321, 5, 32))
@@ -47,7 +47,7 @@ class RoundSixQueue(unittest.TestCase):
 
     def test_shell_preview_uses_only_first_visible_gpu(self):
         env = dict(os.environ, PYTHON=sys.executable, CUDA_VISIBLE_DEVICES="5,2")
-        proc = subprocess.run(["bash", "run_abcd.sh", "--dry-run"], cwd=runner.ROOT, env=env,
+        proc = subprocess.run(["bash", "run_abcd.sh", *EXTRAS, "--dry-run"], cwd=runner.ROOT, env=env,
                               capture_output=True, text=True, timeout=30, check=True)
         commands = [line for line in proc.stdout.splitlines() if line.startswith("[")]
         self.assertEqual(len(commands), 4)
@@ -63,7 +63,7 @@ class ClassificationLoss(unittest.TestCase):
                             dtype=torch.float64, requires_grad=True)
         labels = torch.tensor([[1, 1, 1, 1], [4, 1, 1, 4], [2, 2, 2, 2]])
         original = scores.detach().clone()
-        for s in (1., 4.):
+        for s in (1., 4., 6.):
             for w in (1., .75):
                 with self.subTest(scale=s, weight=w):
                     loss = scaled_event_cross_entropy(scores, labels, 1, scale=s, pure_bg_weight=w)
@@ -82,7 +82,7 @@ class ClassificationLoss(unittest.TestCase):
         scores = torch.rand(2, 10, 47, requires_grad=True)
         for label in (46, 3):
             labels = torch.full((2, 10), label)
-            for s in (1., 4.):
+            for s in (1., 4., 6.):
                 loss = scaled_event_cross_entropy(scores, labels, 46, scale=s, pure_bg_weight=.75)
                 ref = F.cross_entropy(scores.transpose(1, 2) * s, labels) / s
                 torch.testing.assert_close(loss, ref)

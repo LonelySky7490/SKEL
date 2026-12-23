@@ -36,6 +36,13 @@ def diagnostics(pred, truth, bg, split, seg, event):
     holes = (middle & fg[:, 1:-1] & correct[:, :-2] & ~correct[:, 1:-1] & correct[:, 2:])
     pauses = fg[:, :-2] & ~fg[:, 1:-1] & fg[:, 2:] & (truth[:, :-2] == truth[:, 2:])
     filled = pauses & (pred[:, 1:-1] == truth[:, :-2]) & correct[:, :-2] & correct[:, 2:]
+    pred_change = pred[:, 1:] != pred[:, :-1]
+    true_change = truth[:, 1:] != truth[:, :-1]
+    extra_change = pred_change & ~true_change
+    bg_flip = (pred[:, 1:] == bg) != (pred[:, :-1] == bg)
+    full_fg = fg.all(axis=1)
+    perfect = correct.all(axis=1)
+    duration = fg.sum(axis=1)
 
     def pct(values):
         return round(float(values.mean()) * 100, 4) if values.size else ""
@@ -51,12 +58,20 @@ def diagnostics(pred, truth, bg, split, seg, event):
         "pure_bg_false_alarm_pct": pct((~correct[pure_bg]).any(axis=1)),
         "singleton_recall_pct": pct(correct[singleton]),
         "one_second_pause_filled_pct": pct(filled[pauses]),
+        "extra_transitions": int(extra_change.sum()),
+        "extra_bg_fg": int((extra_change & bg_flip).sum()),
+        "missed_transitions": int((true_change & ~pred_change).sum()),
+        "full_perfect": int((full_fg & perfect).sum()),
+        "pure_perfect": int((pure_bg & perfect).sum()),
     }
     # Subsets are video means over the original full vocabulary.
     acc = correct.mean(axis=1)
     per_video = (acc + seg + event) / 3
-    for key, mask in (("full_fg", fg.all(axis=1)), ("mixed", fg.any(axis=1) & ~fg.all(axis=1)),
-                      ("pure_bg", pure_bg)):
+    unseen = split == "open"
+    for key, mask in (("full_fg", full_fg), ("mixed", ~pure_bg & ~full_fg),
+                      ("pure_bg", pure_bg), ("unseen_full_fg", unseen & full_fg),
+                      ("unseen_1to6", unseen & (duration >= 1) & (duration <= 6)),
+                      ("unseen_7to9", unseen & (duration >= 7) & (duration <= 9))):
         row[f"{key}_avg_pct"] = pct(per_video[mask])
     row["event_videos_event_f1_pct"] = pct(event[~pure_bg])
     for name, flag in (("seen", "close"), ("unseen", "open")):
@@ -91,6 +106,10 @@ def save_epoch_report(directory, epoch, batches, meta, bg, total, evidence_batch
     row = {"epoch": epoch, "acc_pct": 100 * acc, "seg_f1_pct": 100 * seg_avg,
            "event_f1_pct": 100 * event_avg, "avg_pct": 100 * ((acc + seg_avg + event_avg) / 3)}
     row.update(diagnostics(pred, truth, bg, split, seg, event))
+    if "true_score" in extra and "best_other_fg_score" in extra:
+        top_fg = (extra["true_score"] > extra["best_other_fg_score"]).all(axis=1)
+        row["full_topfg_but_missed"] = int(
+            ((truth != bg).all(axis=1) & top_fg & (pred == bg).any(axis=1)).sum())
     # Preserve the original total change counters. Isolate each additional
     # stage under the SAME weights, without changing checkpoint selection.
     def count_changes(prefix, before, after):

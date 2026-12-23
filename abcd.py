@@ -87,17 +87,65 @@ def fuse_similarities(audio, vision, signed=False):
     return torch.sqrt(F.relu(audio * vision))
 
 
+def _second_weights(values, labels, bg_id, pure_bg_weight):
+    """A pause inside an event video keeps full weight."""
+    pure_bg = labels.eq(bg_id).all(dim=1, keepdim=True)
+    return torch.ones_like(values).masked_fill(pure_bg, pure_bg_weight)
+
+
 def scaled_event_cross_entropy(scores, labels, bg_id, *, scale=1.0, pure_bg_weight=1.0):
     """Training only. Scores are [B,T,C] after SKEL normalization, labels are [B,T]."""
     logits = scores.transpose(1, 2) * scale
     if pure_bg_weight == 1.0:
         return F.cross_entropy(logits, labels) / scale
 
-    # A real pause in a clip with any foreground keeps full weight.
-    pure_bg = labels.eq(bg_id).all(dim=1, keepdim=True)
     ce = F.cross_entropy(logits, labels, reduction="none")
-    weights = torch.ones_like(ce).masked_fill(pure_bg, pure_bg_weight)
+    weights = _second_weights(ce, labels, bg_id, pure_bg_weight)
     return (weights * ce).sum() / (scale * weights.sum())
+
+
+def same_run_mask(labels):
+    """[B,T,T] membership in uninterrupted runs. Equal labels across a gap stay separate."""
+    changes = labels[:, 1:].ne(labels[:, :-1])
+    runs = F.pad(changes.long().cumsum(1), (1, 0))
+    return runs[:, :, None].eq(runs[:, None, :])
+
+
+def _true_margin(scores, labels):
+    index = labels.unsqueeze(-1)
+    true = scores.gather(-1, index).squeeze(-1)
+    rival = scores.scatter(-1, index, -torch.inf).amax(dim=-1)
+    return true - rival
+
+
+def run_distillation_loss(teacher, student, labels, same_run, bg_id, pure_bg_weight):
+    """B/D. Use unscaled normalized scores. Return detached diagnostics alongside the loss."""
+    with torch.no_grad():
+        # Exclude the query before averaging, including in background runs.
+        peers = same_run & ~torch.eye(labels.size(1), device=labels.device, dtype=torch.bool)
+        margins = _true_margin(teacher, labels)
+        other_sum = (peers * margins[:, None, :]).sum(-1)
+        target = (other_sum / peers.sum(-1).clamp_min(1)).clamp(0., 0.15)
+    student_margin = _true_margin(student, labels)
+    deficits = F.relu(target - student_margin) * target.gt(0)
+    weights = _second_weights(deficits, labels, bg_id, pure_bg_weight)
+    # Keep every second in the denominator, even if it provided no training signal.
+    loss = (weights * deficits).sum() / weights.sum()
+    return loss, target, student_margin.detach()
+
+
+def run_attention_loss(logits, labels, same_run, bg_id):
+    """C/D. KL(uniform in the run || attention) over valid queries, modalities and heads."""
+    if not logits:
+        raise ValueError("Run attention needs both temporal self-attention branches")
+    # Each input is [B,H,T,T]. The query itself belongs to its target distribution.
+    log_probs = F.log_softmax(torch.cat(logits, dim=1), dim=-1)
+    length = same_run.sum(dim=-1)
+    valid = labels.ne(bg_id) & length.ge(2)
+    uniform = same_run.to(log_probs.dtype) / length.unsqueeze(-1)
+    kl = F.kl_div(log_probs, uniform[:, None], reduction="none").sum(-1)
+    loss = (kl.mean(dim=1) * valid).sum() / valid.sum().clamp_min(1)
+    return loss, valid
 
 
 def hard_two_cross_entropy(logits, labels):

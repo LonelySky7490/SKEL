@@ -40,7 +40,13 @@ ROUND_SIX = {
     "AT-BG": ("--pure_bg_weight", "0.75"),
     "AT-S4-BG": ("--train_ce_scale", "4", "--pure_bg_weight", "0.75"),
 }
-DEFAULT_GROUPS = tuple(ROUND_SIX)
+ROUND_SEVEN = {
+    "R7A": ("--train_ce_scale", "6", "--pure_bg_weight", "0.75"),
+    "R7B": (*ROUND_SIX["AT-S4-BG"], "--run_kd_weight", "0.05"),
+    "R7C": (*ROUND_SIX["AT-S4-BG"], "--run_attn_weight", "0.01"),
+    "R7D": (*ROUND_SIX["AT-S4-BG"], "--run_kd_weight", "0.05", "--run_attn_weight", "0.01"),
+}
+DEFAULT_GROUPS = tuple(ROUND_SEVEN)
 ROUND_TWO = ("AT", "AH", "ATH", "AC")
 METRICS = ("acc_pct", "seg_f1_pct", "event_f1_pct")
 FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
@@ -50,11 +56,11 @@ FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
 def group_name(text):
     name = text.upper()
     if name == "BASE" or any(name in groups for groups in
-                              (ROUND_SIX, ROUND_FIVE, ROUND_FOUR, ROUND_THREE, ROUND_TWO)):
+                              (ROUND_SEVEN, ROUND_SIX, ROUND_FIVE, ROUND_FOUR, ROUND_THREE, ROUND_TWO)):
         return name
     if not name or len(set(name)) != len(name) or set(name) - set("ABCD"):
         raise argparse.ArgumentTypeError(
-            "Use AT, AT-S4, AT-BG, AT-S4-BG, ATDIV, ATFG, ATCL, ATMASK, "
+            "Use R7A, R7B, R7C, R7D, AT, AT-S4, AT-BG, AT-S4-BG, ATDIV, ATFG, ATCL, ATMASK, "
             "ATVN, ATVNE, ATVNS, ATVNP, ATC10, ATLR, ATV, ATX, AH, ATH, AC, "
             "BASE or a first-round ABCD combination")
     return "".join(sorted(name))
@@ -98,7 +104,9 @@ def select_devices(visible, count):
 
 
 def build_command(group, directory, args):
-    if group in ROUND_SIX:
+    if group in ROUND_SEVEN:
+        flags = ["--exp_a", "--exp_t", *ROUND_SEVEN[group]]
+    elif group in ROUND_SIX:
         flags = ["--exp_a", "--exp_t", *ROUND_SIX[group]]
     elif group in ROUND_FIVE:
         flags = ["--exp_a", "--exp_t", ROUND_FIVE[group]]
@@ -258,6 +266,8 @@ def main():
         print("ATLR only changes the learning rate from epoch 4. This run is equivalent to AT.")
     if args.epochs == 1 and set(args.groups).intersection(("ATFG", "ATCL", "ATMASK")):
         print("ATFG, ATCL and ATMASK need epoch 2 for the center bank to affect training.")
+    if args.epochs == 1 and set(args.groups).intersection(("R7B", "R7D")):
+        print("Run distillation starts at epoch 2. At epoch 1 R7B matches AT-S4-BG and R7D matches R7C.")
     if args.dry_run:
         for i, (group, cmd) in enumerate(commands.items()):
             slot = (f"GPU {devices[i % len(devices)]}" if i < len(devices) or len(devices) == 1

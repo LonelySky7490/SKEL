@@ -24,7 +24,8 @@ from dataloader import OVAVE_Dataset
 from config import cfg
 from abcd import (full_foreground_pull, fuse_similarities, hard_two_cross_entropy,
                   training_schedule, vote_stages, boundary_margin, foreground_av_contrast,
-                  center_features, masked_teacher, superclass_members, scaled_event_cross_entropy)
+                  center_features, masked_teacher, superclass_members, scaled_event_cross_entropy,
+                  same_run_mask, run_distillation_loss, run_attention_loss)
 import pdb
 
 parser.add_argument('--num_clusters', type=int, default=20, help='Number of clusters for KMeans')
@@ -61,17 +62,28 @@ round_five.add_argument('--exp_fg_clusters', action='store_true', help='Exclude 
 round_five.add_argument('--exp_student_cl', action='store_true', help='Align temporal student features to centers')
 round_five.add_argument('--exp_teacher_mask', action='store_true', help='Limit teacher residuals to retained foreground queries')
 
-parser.add_argument('--train_ce_scale', type=float, default=1.0, choices=(1.0, 4.0),
+parser.add_argument('--train_ce_scale', type=float, default=1.0, choices=(1.0, 4.0, 6.0),
                     help='Training classification term only: CE(scale * scores, labels) / scale')
 parser.add_argument('--pure_bg_weight', type=float, default=1.0, choices=(1.0, 0.75),
                     help='Relative classification weight for entirely background training videos')
+parser.add_argument('--run_kd_weight', type=float, default=0., choices=(0., 0.05),
+                    help='Distill teacher margins within continuous label runs from epoch 2')
+parser.add_argument('--run_attn_weight', type=float, default=0., choices=(0., 0.01),
+                    help='Supervise temporal attention within foreground runs from epoch 1')
 
 args = get_and_save_args(parser)
 adjust_ce = args.train_ce_scale != 1.0 or args.pure_bg_weight != 1.0
 interventions = {key for key, enabled in vars(args).items() if key.startswith('exp_') and enabled}
 at_only = interventions == {'exp_a', 'exp_t'} and not args.disable_cluster_module
 if adjust_ce and not at_only:
-    parser.error("Round six training adjustments require only --exp_a --exp_t and the cluster module")
+    parser.error("Classification adjustments require only --exp_a --exp_t and the cluster module")
+if args.train_ce_scale == 6 and args.pure_bg_weight != 0.75:
+    parser.error("R7A requires --pure_bg_weight 0.75")
+if args.run_kd_weight or args.run_attn_weight:
+    if not at_only or args.train_ce_scale != 4 or args.pure_bg_weight != 0.75:
+        parser.error("R7B/C/D require AT with --train_ce_scale 4 --pure_bg_weight 0.75")
+    if not cfg.TA.TA_ATTN_FLAG:
+        parser.error("R7B/C/D require the temporal student")
 if args.exp_encoded_div or args.exp_fg_clusters or args.exp_student_cl or args.exp_teacher_mask:
     if not (args.exp_a and args.exp_t) or args.disable_cluster_module or any((
             args.exp_b, args.exp_c, args.exp_d, args.exp_h, args.exp_lr, args.exp_v, args.exp_x)):
@@ -340,6 +352,48 @@ def main():
     return best_accuracy
 
 
+def _gradient_norm(term, tensors):
+    """For sampled logs only. Do not accumulate anything into parameter gradients."""
+    grads = torch.autograd.grad(term, tensors, retain_graph=True)
+    return torch.stack([grad.square().sum() for grad in grads]).sum().sqrt().item()
+
+
+def temporal_training_terms(embeddings, teacher, labels, epoch, n_iter):
+    """Training-only terms. Epochs are zero-based inside the training loop."""
+    bg = cfg.TRAIN_BG_CLASS_ID
+    same_run = same_run_mask(labels)
+    sampled = n_iter % args.print_iter_freq == 0
+    student = None
+    extra = teacher.new_zeros(())
+    if args.run_kd_weight and epoch >= 1:
+        # Keep the normal teacher CE and feature KD graphs unchanged. Only student
+        # audio and vision should receive gradients from this additional term.
+        inputs = dict(embeddings, text=embeddings['text'].detach())
+        student = classification_scores(inputs, bg, student=True)[0]
+        kd, target, margin = run_distillation_loss(
+            teacher, student, labels, same_run, bg, args.pure_bg_weight)
+        term = args.run_kd_weight * kd
+        extra = extra + term
+        if sampled:
+            supported = target.gt(0)
+            eligible = same_run.sum(-1).gt(1).sum().item()
+            count = supported.sum().item()
+            weak = (supported & margin.lt(target)).sum().item()
+            logger.info(f"Run KD [{epoch}][{n_iter}] weighted={term.item():.7f} "
+                        f"support={count}/{eligible} weak={weak}/{count} "
+                        f"score_grad_norm={_gradient_norm(term, student):.7g}")
+    if args.run_attn_weight:
+        logits = embeddings['temporal_attention_logits']
+        kl, valid = run_attention_loss(logits, labels, same_run, bg)
+        term = args.run_attn_weight * kl
+        extra = extra + term
+        if sampled:
+            logger.info(f"Run attention [{epoch}][{n_iter}] weighted={term.item():.7f} "
+                        f"valid={valid.sum().item()}/{labels.numel()} "
+                        f"logit_grad_norm={_gradient_norm(term, logits):.7g}")
+    return extra, student.detach() if student is not None else None
+
+
 def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_center, optimizer, epoch,
                 cluster_bank=None, index_to_cluster=None):
     batch_time = AverageMeter()
@@ -415,7 +469,10 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
             'raw_audio_guide_centers': guide_centers_a
         }
 
-        embeddings = model(inputs)
+        if args.run_attn_weight:
+            embeddings = model(inputs, return_temporal_attention=True)
+        else:
+            embeddings = model(inputs)
 
         if args.exp_teacher_mask and has_bank:
             # A zero center at t does not prevent attention to another time.
@@ -534,6 +591,12 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         loss_kd = 0.2083 * (loss_kd_v + loss_kd_a)
         loss = loss + loss_kd
 
+        student_scores = None
+        if args.run_attn_weight or (args.run_kd_weight and epoch >= 1):
+            extra, student_scores = temporal_training_terms(
+                embeddings, pred_logits, full_labels, epoch, n_iter)
+            loss = loss + extra
+
         if args.exp_x:
             # Use the student features, before class-center injection. Test
             # videos are never paired with one another.
@@ -566,8 +629,9 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
                 with torch.no_grad():
                     bg = cfg.TRAIN_BG_CLASS_ID
                     fg = full_labels.ne(bg)
-                    student_scores = (classification_scores(embeddings, bg, student=True)[0]
-                                      if has_bank else pred_logits.detach())
+                    if student_scores is None:
+                        student_scores = (classification_scores(embeddings, bg, student=True)[0]
+                                          if has_bank else pred_logits.detach())
                     teacher_miss = (pred_logits.argmax(-1).eq(bg) & fg).sum().item()
                     student_miss = (student_scores.argmax(-1).eq(bg) & fg).sum().item()
                     fg_count = fg.sum().item()
