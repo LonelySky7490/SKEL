@@ -1,6 +1,7 @@
 import os
 import time
 import random
+import re
 import json
 from tqdm import tqdm
 import torch
@@ -22,6 +23,7 @@ from imagebind_finetune.models.imagebind_model import ModalityType
 from einops import rearrange, repeat, reduce
 from dataloader import OVAVE_Dataset
 from config import cfg
+import round8
 from abcd import (full_foreground_pull, fuse_similarities, hard_two_cross_entropy,
                   training_schedule, vote_stages, boundary_margin, foreground_av_contrast,
                   center_features, masked_teacher, superclass_members, scaled_event_cross_entropy,
@@ -70,11 +72,27 @@ parser.add_argument('--run_kd_weight', type=float, default=0., choices=(0., 0.05
                     help='Distill teacher margins within continuous label runs from epoch 2')
 parser.add_argument('--run_attn_weight', type=float, default=0., choices=(0., 0.01),
                     help='Supervise temporal attention within foreground runs from epoch 1')
+parser.add_argument('--round8', choices=tuple(round8.START), help='One independent AT-S4-BG variant')
 
 args = get_and_save_args(parser)
 adjust_ce = args.train_ce_scale != 1.0 or args.pure_bg_weight != 1.0
 interventions = {key for key, enabled in vars(args).items() if key.startswith('exp_') and enabled}
 at_only = interventions == {'exp_a', 'exp_t'} and not args.disable_cluster_module
+evaluation_epoch = 1
+if args.evaluate and args.resume:
+    tag = re.search(r'_(R8[A-Z])_epoch(\d+)\.pth\.tar$', os.path.basename(args.resume))
+    if tag and tag.group(1) != args.round8:
+        parser.error(f"Use run_abcd.sh {tag.group(1)} --evaluate with this checkpoint")
+    if args.round8:
+        if not tag or int(tag.group(2)) < 1:
+            parser.error("Round eight evaluation needs the checkpoint's original group and epoch suffix")
+        evaluation_epoch = int(tag.group(2))
+if args.round8:
+    if (not at_only or args.train_ce_scale != 4 or args.pure_bg_weight != .75
+            or args.run_kd_weight or args.run_attn_weight or not cfg.TA.TA_ATTN_FLAG):
+        parser.error("Round eight requires only AT-S4-BG, the temporal student and the cluster module")
+    if args.evaluate != bool(args.resume):
+        parser.error("Round eight trains from ImageBind. Only --evaluate uses --resume.")
 if adjust_ce and not at_only:
     parser.error("Classification adjustments require only --exp_a --exp_t and the cluster module")
 if args.train_ce_scale == 6 and args.pure_bg_weight != 0.75:
@@ -300,6 +318,10 @@ def main():
     else:
         logger.info(f"\nNo checkpoint specified. Starting from scratch.\n")
 
+    if args.round8 == "R8D":
+        logger.info("R8D fusion " + " ".join(
+            f"{key}={getattr(mainModel, key).item():.7g}"
+            for key in ("alpha_v", "beta_v", "alpha_a", "beta_a")))
     latest_cluster_bank = None
     latest_index_to_cluster = None
 
@@ -311,7 +333,8 @@ def main():
         else:
             latest_cluster_bank, latest_index_to_cluster = run_text_clustering(mainModel, train_dataloader,
                                                                                n_clusters=args.num_clusters)
-        validate_epoch(mainModel, test_dataloader, criterion, criterion_event, epoch=0, eval_only=True)
+        validate_epoch(mainModel, test_dataloader, criterion, criterion_event,
+                       epoch=evaluation_epoch - 1, eval_only=True)
 
         return
 
@@ -358,6 +381,17 @@ def _gradient_norm(term, tensors):
     return torch.stack([grad.square().sum() for grad in grads]).sum().sqrt().item()
 
 
+def log_round8(group, epoch, step, loss, inputs, stats, labels=None):
+    # Sampled score/prompt gradients do not accumulate in model parameters.
+    grad, = torch.autograd.grad(loss, inputs, retain_graph=True)
+    stats["grad_norm"] = grad.norm()
+    if labels is not None:
+        for name, mask in round8.regions(labels, cfg.TRAIN_BG_CLASS_ID).items():
+            stats[name + "_grad_norm"] = grad[mask].norm()
+    values = " ".join(f"{k}={float(v):.7g}" for k, v in stats.items())
+    logger.info(f"{group} term [{epoch}][{step}] weighted={loss.item():.7g} {values}")
+
+
 def temporal_training_terms(embeddings, teacher, labels, epoch, n_iter):
     """Training-only terms. Epochs are zero-based inside the training loop."""
     bg = cfg.TRAIN_BG_CLASS_ID
@@ -396,6 +430,11 @@ def temporal_training_terms(embeddings, teacher, labels, epoch, n_iter):
 
 def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_center, optimizer, epoch,
                 cluster_bank=None, index_to_cluster=None):
+    variant = round8.active(args.round8, epoch + 1)
+    if args.round8:
+        logger.info(f"{args.round8} epoch={epoch + 1} active={variant or 'AT-S4-BG'}")
+        if variant and cluster_bank is None:
+            raise RuntimeError("Missing cluster bank after the warm-up epoch")
     batch_time = AverageMeter()
     losses = AverageMeter()
     train_acc = AverageMeter()
@@ -482,10 +521,16 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
             embeddings['audio'] = masked_teacher(
                 embeddings['audio_student'], embeddings['audio'], valid_cl_mask_a, keep_center_mask_a)
 
-        pred_logits, _, _, _ = classification_scores(embeddings, cfg.TRAIN_BG_CLASS_ID)
+        sample = n_iter % args.print_iter_freq == 0
+        detail = {} if sample and variant == "R8D" else None
+        pred_logits, _, _, _ = classification_scores(
+            embeddings, cfg.TRAIN_BG_CLASS_ID, agreement=variant == "R8D", evidence=detail)
         if torch.sum(pred_logits.isnan()) > 0: continue
 
-        if args.exp_h:
+        if variant == "R8E":
+            loss, stats = round8.easy_background_ce(
+                pred_logits, full_labels, cfg.TRAIN_BG_CLASS_ID, args.train_ce_scale, args.pure_bg_weight)
+        elif args.exp_h:
             loss = hard_two_cross_entropy(pred_logits, full_labels)
         elif adjust_ce:
             loss = scaled_event_cross_entropy(
@@ -494,6 +539,12 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         else:
             loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
         event_ce = loss.detach()
+        if sample and variant in ("R8D", "R8E"):
+            if detail is not None:
+                delta = detail["bg_delta"]
+                stats = {"valid": detail["av_valid"].sum(), "lower_bg": delta.gt(0).sum(),
+                         "raise_bg": delta.lt(0).sum(), "delta": delta.mean()}
+            log_round8(variant, epoch, n_iter, loss, pred_logits, stats, full_labels)
 
         if args.exp_edge:
             edge_loss = boundary_margin(pred_logits, full_labels, cfg.TRAIN_BG_CLASS_ID)
@@ -592,6 +643,25 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         loss = loss + loss_kd
 
         student_scores = None
+        if variant in ("R8A", "R8B"):
+            # Reuse the same student features. No text or teacher gradients from these terms.
+            inputs_kd = dict(embeddings, text=embeddings['text'].detach())
+            student = classification_scores(inputs_kd, bg_id, student=True)[0]
+            if variant == "R8A":
+                term, stats = round8.foreground_distillation(
+                    pred_logits, student, full_labels, bg_id, args.pure_bg_weight)
+            else:
+                term, stats = round8.pair_ranking(student, full_labels, bg_id, args.pure_bg_weight)
+            if sample:
+                log_round8(variant, epoch, n_iter, term, student, stats, full_labels)
+            loss = loss + term
+            student_scores = student.detach()
+        elif variant == "R8C":
+            term, stats = round8.prompt_contrast(
+                embeddings["prompts_proj"], embeddings["vision"], embeddings["audio"], full_labels, bg_id)
+            if sample:
+                log_round8(variant, epoch, n_iter, term, embeddings["prompts_proj"], stats)
+            loss = loss + term
         if args.run_attn_weight or (args.run_kd_weight and epoch >= 1):
             extra, student_scores = temporal_training_terms(
                 embeddings, pred_logits, full_labels, epoch, n_iter)
@@ -630,12 +700,21 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
                     bg = cfg.TRAIN_BG_CLASS_ID
                     fg = full_labels.ne(bg)
                     if student_scores is None:
-                        student_scores = (classification_scores(embeddings, bg, student=True)[0]
+                        student_scores = (classification_scores(
+                            embeddings, bg, student=True, agreement=variant == "R8D")[0]
                                           if has_bank else pred_logits.detach())
                     teacher_miss = (pred_logits.argmax(-1).eq(bg) & fg).sum().item()
                     student_miss = (student_scores.argmax(-1).eq(bg) & fg).sum().item()
                     fg_count = fg.sum().item()
                     guide_value = guide_term.item() if guide_term is not None else 0.0
+                    if args.round8:
+                        bg_counts = {}
+                        for key, mask in round8.regions(full_labels, bg).items():
+                            if key != "fg":
+                                for branch, out in (("teacher", pred_logits), ("student", student_scores)):
+                                    fp = (out.argmax(-1).ne(bg) & mask).sum().item()
+                                    bg_counts[f"{branch}_{key}_fp"] = f"{fp}/{mask.sum().item()}"
+                        logger.info(f"Background [{epoch}][{n_iter}] {bg_counts}")
                 logger.info(
                     f"Train terms [{epoch}][{n_iter}] CE={event_ce.item():.6f} "
                     f"div={diversity_term.item():.6f} guide={guide_value:.6f} "
@@ -668,7 +747,7 @@ def compute_cross_modal_similarity(tensor_a, tensor_t):
     return cos_sim
 
 
-def classification_scores(outputs, bg_id, *, student=False):
+def classification_scores(outputs, bg_id, *, student=False, agreement=False, evidence=None):
     """Use the same SKEL scoring, normalization and temporal rules in all paths."""
     audio = outputs['audio_student' if student else 'audio']
     vision = outputs['vision_student' if student else 'vision']
@@ -688,6 +767,9 @@ def classification_scores(outputs, bg_id, *, student=False):
     low = scores.min(-1)[0].unsqueeze(-1)
     high = scores.max(-1)[0].unsqueeze(-1)
     scores = (scores - low) / (high - low + 1e-8) * valid
+    if agreement or evidence is not None:
+        scores = round8.agreement_scores(scores, simm_at, simm_vt, valid, bg_id,
+                                         enabled=agreement, evidence=evidence)
     if not args.exp_v:
         return scores, None, None, None
     final, voted, guarded = vote_stages(scores, bg_id, local=args.exp_n, path=args.exp_path)
@@ -697,6 +779,9 @@ def classification_scores(outputs, bg_id, *, student=False):
 @torch.no_grad()
 def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eval_only=False):
     report_batches = [] if args.result_file and not eval_only else None
+    agreement = round8.active(args.round8, epoch + 1) == "R8D"
+    if args.round8:
+        logger.info(f"Evaluate {args.round8} epoch={epoch + 1} agreement={agreement}")
     evidence_batches = []
     batch_time = AverageMeter()
     losses = AverageMeter()
@@ -727,7 +812,9 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
 
         outputs = model(inputs)
 
-        pred_logits, before_vote, voted, guarded = classification_scores(outputs, cfg.TOTAL_BG_CLASS_ID)
+        detail = {} if args.round8 and report_batches is not None else None
+        pred_logits, before_vote, voted, guarded = classification_scores(
+            outputs, cfg.TOTAL_BG_CLASS_ID, agreement=agreement, evidence=detail)
 
         if args.test_strategy_type == 'v1':
             loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
@@ -741,6 +828,8 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
                 evidence_batches.append(score_evidence(
                     pred_logits, full_labels, cfg.TOTAL_BG_CLASS_ID, before_vote,
                     voted if args.exp_n else None, guarded if args.exp_path else None))
+                if detail is not None:
+                    evidence_batches[-1].update({key: value.cpu().numpy() for key, value in detail.items()})
                 top = pred_logits.topk(2, dim=-1).values
                 report_batches.append((np.asarray(vid_name, dtype=str), pred_logits.argmax(-1).cpu().numpy(),
                                        full_labels.cpu().numpy(), (top[..., 0] - top[..., 1]).cpu().numpy(),
@@ -825,10 +914,12 @@ def save_checkpoint(state_dict, top1, task, epoch, seed):
     import datetime
     timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     stem = os.path.join(args.snapshot_pref, f'task_{task}_best_model_{timestamp}')
-    model_name = stem + '.pth.tar'
+    # Keep a plain state_dict and carry the scoring phase in the filename.
+    suffix = f'_{args.round8}_epoch{epoch:02d}' if args.round8 else ''
+    model_name = stem + suffix + '.pth.tar'
     # Fast runs can save an extra early checkpoint in the same second as the best.
     if os.path.exists(model_name):
-        model_name = f'{stem}_epoch{epoch:02d}_{datetime.datetime.now():%f}.pth.tar'
+        model_name = f'{stem}_epoch{epoch:02d}_{datetime.datetime.now():%f}{suffix}.pth.tar'
     torch.save(state_dict, model_name)
     print("best model is saved to ", model_name)
 

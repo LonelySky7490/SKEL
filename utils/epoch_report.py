@@ -89,6 +89,36 @@ def diagnostics(pred, truth, bg, split, seg, event):
     return row
 
 
+def competition_diagnostics(pred, truth, bg, extra):
+    """Offline checks on completed predictions. No thresholds go back to the model."""
+    fg = truth != bg
+    top = fg & (extra["true_score"] > extra["best_other_fg_score"])
+    gap = extra["fg_gap"]
+    positive, negative = gap[fg], np.sort(gap[~fg])
+    row = {
+        "only_bg_seconds": int((top & (pred == bg)).sum()),
+        "bg_false_positive_seconds": int(((~fg) & (pred != bg)).sum()),
+        "topfg_pct": 100 * top.sum() / max(1, fg.sum()),
+        "fg_gap_mean": positive.mean() if positive.size else "",
+        "bg_gap_mean": negative.mean() if negative.size else "",
+        "gap_auc_pct": "", "hit_at_4708_fp_pct": "",
+        "av_valid_pct": 100 * extra["av_valid"].mean(),
+        "av_agree_pct": 100 * (extra["audio_fg_ids"][..., 0] == extra["vision_fg_ids"][..., 0]).mean(),
+        "bg_lowered": int((extra["bg_delta"] > 0).sum()),
+        "bg_raised": int((extra["bg_delta"] < 0).sum()),
+    }
+    if positive.size and negative.size:
+        left = np.searchsorted(negative, positive, side="left")
+        right = np.searchsorted(negative, positive, side="right")
+        row["gap_auc_pct"] = 50 * (left + right).mean() / negative.size
+        # R6D E5 had 4708 FP seconds. Compare only on the full split, without
+        # breaking a tie at the cutoff or changing the official predictions.
+        if negative.size == 22380 and positive.size == 35820 and negative[-4709] < negative[-4708]:
+            cutoff = (float(negative[-4709]) + float(negative[-4708])) / 2
+            row["hit_at_4708_fp_pct"] = 100 * (top & (gap.astype(np.float64) > cutoff)).sum() / positive.size
+    return row
+
+
 def save_epoch_report(directory, epoch, batches, meta, bg, total, evidence_batches=None):
     """Save the per-video evidence and append one summary row per evaluation."""
     ids, pred, truth, margin, seg, event = (np.concatenate(parts) for parts in zip(*batches))
@@ -117,6 +147,9 @@ def save_epoch_report(directory, epoch, batches, meta, bg, total, evidence_batch
         row[prefix + "_fixed"] = int(((before != truth) & (after == truth)).sum())
         row[prefix + "_broken"] = int(((before == truth) & (after != truth)).sum())
 
+    if "pre_bg_pred" in extra:
+        count_changes("bg_rule", extra["pre_bg_pred"], pred)
+        row.update(competition_diagnostics(pred, truth, bg, extra))
     if "pre_vote_pred" in extra:
         count_changes("vote", extra["pre_vote_pred"], pred)
     if "atv_pred" in extra:

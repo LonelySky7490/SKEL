@@ -118,7 +118,8 @@ def _true_margin(scores, labels):
     return true - rival
 
 
-def run_distillation_loss(teacher, student, labels, same_run, bg_id, pure_bg_weight):
+def run_distillation_loss(teacher, student, labels, same_run, bg_id, pure_bg_weight,
+                          *, foreground_only=False):
     """B/D. Use unscaled normalized scores. Return detached diagnostics alongside the loss."""
     with torch.no_grad():
         # Exclude the query before averaging, including in background runs.
@@ -128,6 +129,8 @@ def run_distillation_loss(teacher, student, labels, same_run, bg_id, pure_bg_wei
         target = (other_sum / peers.sum(-1).clamp_min(1)).clamp(0., 0.15)
     student_margin = _true_margin(student, labels)
     deficits = F.relu(target - student_margin) * target.gt(0)
+    if foreground_only:
+        deficits = deficits.masked_fill(labels.eq(bg_id), 0)
     weights = _second_weights(deficits, labels, bg_id, pure_bg_weight)
     # Keep every second in the denominator, even if it provided no training signal.
     loss = (weights * deficits).sum() / weights.sum()

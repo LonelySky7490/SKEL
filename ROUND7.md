@@ -14,16 +14,16 @@ git pull --ff-only origin SKEL-6.3astra
 预览、检查环境、启动单卡串行训练分别使用以下三条命令。
 
 ```bash
-bash run_abcd.sh --dry-run
-bash run_abcd.sh --check
-bash run_abcd.sh
+bash run_abcd.sh R7A R7B R7C R7D --dry-run
+bash run_abcd.sh R7A R7B R7C R7D --check
+bash run_abcd.sh R7A R7B R7C R7D
 ```
 
 默认使用第一张可见 GPU。若作业平台已指定 GPU，保留它设置的 `CUDA_VISIBLE_DEVICES`。如需后台运行，用下面的命令代替最后一条，避免启动两份训练。
 
 ```bash
 log="round7_$(date +%Y%m%d_%H%M%S).log"
-nohup bash run_abcd.sh > "$log" 2>&1 &
+nohup bash run_abcd.sh R7A R7B R7C R7D > "$log" 2>&1 &
 echo "PID=$! LOG=$log"
 tail -f "$log"
 ```
@@ -35,7 +35,7 @@ tail -f "$log"
 | C | `bash run_abcd.sh R7C` | 4 | 0 | 0.01 |
 | D | `bash run_abcd.sh R7D` | 4 | 0.05 | 0.01 |
 
-只补跑 B 和 D 时运行 `bash run_abcd.sh R7B R7D`。单字母 A、B、C、D 仍表示第一轮。需要额外的第六轮对照时单独运行 `bash run_abcd.sh AT-S4-BG`。默认队列只训练上表四组。
+只补跑 B 和 D 时运行 `bash run_abcd.sh R7B R7D`。单字母 A、B、C、D 仍表示第一轮。需要额外的第六轮对照时单独运行 `bash run_abcd.sh AT-S4-BG`。不带组名时当前默认运行第八轮。
 
 每组独立从 ImageBind Huge 预训练权重开始，使用同一随机种子 54321、K-Means 随机状态 42、每组 5 轮、训练和评测批大小 32、Adam 学习率 2e-5、梯度裁剪 0.8、K=10、中心丢弃率 0.7、提示词数量 4。共 20 轮，每轮按原有 `total` 和 `v1` 测试。保留测试集三项指标均值选轮的方式。四组都使用 `--exp_a --exp_t`，关闭 V、N、P。推理仅使用学生音视频特征和文本直接逐秒分类。
 
@@ -79,4 +79,14 @@ tail -f "$log"
 
 比较最佳轮及固定第 3、5 轮。先看 Event F1、Segment F1 和未见类全程事件表现，再核对短事件、单秒召回、真实停顿被填平的比例、纯背景表现和 `event_videos_all_bg`。多余切换减少的同时若整条漏判增加，需要检查模型是否更偏向背景。
 
-回传时保留 `plan.json`、`summary.csv` 及各组日志、JSON、CSV、NPZ，权重可留在服务器。单独复测任一组权重统一使用 [README 中的复测命令](README.md#输出与复测)。
+回传时保留 `plan.json`、`summary.csv` 及各组日志、JSON、CSV、NPZ，权重可留在服务器。第七轮权重按以下方式复测，替换实际文件名。
+
+```bash
+ckpt="ExpResults/ABCD_时间戳/R7D/实际文件名.pth.tar"
+python train.py --evaluate --resume "$ckpt" --snapshot_pref "$(dirname "$ckpt")/" \
+  --seed 54321 --model fine_tune_baseline_v1_train_fully \
+  --train_batch_size 32 --val_batch_size 32 --test_batch_size 32 \
+  --test_data_type total --val_data_type total --test_strategy_type v1 \
+  --num_clusters 10 --center_dropout 0.7 --manifold_token_num 4 \
+  --exp_a --exp_t
+```

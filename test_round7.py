@@ -20,7 +20,7 @@ from utils.epoch_report import diagnostics
 
 
 class RoundSevenQueue(unittest.TestCase):
-    def test_serial_default_matches_single_jobs(self):
+    def test_explicit_round_seven_matches_single_jobs(self):
         groups = ["R7A", "R7B", "R7C", "R7D"]
         with tempfile.TemporaryDirectory(prefix="skel seven ") as tmp:
             root = Path(tmp).resolve()
@@ -36,7 +36,7 @@ Path('busy').unlink()
 """)
             with patch.object(runner, "ROOT", root), patch.object(runner, "check_environment"), \
                     patch.dict(os.environ, CUDA_VISIBLE_DEVICES="5,7"), \
-                    patch.object(sys, "argv", ["runner", "--output", tmp]), \
+                    patch.object(sys, "argv", ["runner", *groups, "--output", tmp]), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(runner.main(), 0)
             folder, = root.glob("ABCD_*")

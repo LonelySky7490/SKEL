@@ -46,7 +46,8 @@ ROUND_SEVEN = {
     "R7C": (*ROUND_SIX["AT-S4-BG"], "--run_attn_weight", "0.01"),
     "R7D": (*ROUND_SIX["AT-S4-BG"], "--run_kd_weight", "0.05", "--run_attn_weight", "0.01"),
 }
-DEFAULT_GROUPS = tuple(ROUND_SEVEN)
+ROUND_EIGHT = ("R8B", "R8D", "R8C", "R8A", "R8E")
+DEFAULT_GROUPS = ROUND_EIGHT
 ROUND_TWO = ("AT", "AH", "ATH", "AC")
 METRICS = ("acc_pct", "seg_f1_pct", "event_f1_pct")
 FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
@@ -56,11 +57,11 @@ FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
 def group_name(text):
     name = text.upper()
     if name == "BASE" or any(name in groups for groups in
-                              (ROUND_SEVEN, ROUND_SIX, ROUND_FIVE, ROUND_FOUR, ROUND_THREE, ROUND_TWO)):
+                              (ROUND_EIGHT, ROUND_SEVEN, ROUND_SIX, ROUND_FIVE, ROUND_FOUR, ROUND_THREE, ROUND_TWO)):
         return name
     if not name or len(set(name)) != len(name) or set(name) - set("ABCD"):
         raise argparse.ArgumentTypeError(
-            "Use R7A, R7B, R7C, R7D, AT, AT-S4, AT-BG, AT-S4-BG, ATDIV, ATFG, ATCL, ATMASK, "
+            "Use R8B, R8D, R8C, R8A, R8E, R7A, R7B, R7C, R7D, AT, AT-S4, AT-BG, AT-S4-BG, ATDIV, ATFG, ATCL, ATMASK, "
             "ATVN, ATVNE, ATVNS, ATVNP, ATC10, ATLR, ATV, ATX, AH, ATH, AC, "
             "BASE or a first-round ABCD combination")
     return "".join(sorted(name))
@@ -80,12 +81,16 @@ def parse_args():
     default_weights = original if original.is_file() else Path(".checkpoints/imagebind_huge.pth")
     parser.add_argument("--weights", default=os.getenv("SKEL_IMAGEBIND", str(default_weights)))
     parser.add_argument("--output", default="ExpResults", help="parent for unique run directories")
+    parser.add_argument("--evaluate", type=Path, metavar="RUN_OR_CHECKPOINT",
+                        help="evaluate a single round-eight group using its run directory or checkpoint")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="print commands without writing or training")
     mode.add_argument("--check", action="store_true", help="check prerequisites only")
     args = parser.parse_args()
     if len(set(args.groups)) != len(args.groups):
         parser.error("Duplicate experiment in queue")
+    if args.evaluate and (len(args.groups) != 1 or args.groups[0] not in ROUND_EIGHT):
+        parser.error("--evaluate needs exactly one group from " + ", ".join(ROUND_EIGHT))
     if min(args.epochs, args.batch_size) < 1 or not 0 <= args.seed < 2**32:
         parser.error("epochs and batch-size must be positive, seed must be in [0, 2**32)")
     return args
@@ -103,8 +108,26 @@ def select_devices(visible, count):
     return devices
 
 
+def evaluation_checkpoint(group, source):
+    path = source.expanduser().resolve()
+    if path.is_dir():
+        with (path / "summary.csv").open(encoding="utf-8") as stream:
+            matches = [r for r in csv.DictReader(stream)
+                       if r["experiment"] == group and r["status"] == "done" and r["checkpoint"]]
+        if len(matches) != 1:
+            raise ValueError(f"No unique completed {group} checkpoint in {path}/summary.csv")
+        path = path / group / Path(matches[0]["checkpoint"]).name
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    if not re.search(rf"_{group}_epoch[0-9]+\.pth\.tar$", path.name):
+        raise ValueError(f"Expected a {group} checkpoint with its original group and epoch suffix")
+    return path
+
+
 def build_command(group, directory, args):
-    if group in ROUND_SEVEN:
+    if group in ROUND_EIGHT:
+        flags = ["--exp_a", "--exp_t", *ROUND_SIX["AT-S4-BG"], "--round8", group]
+    elif group in ROUND_SEVEN:
         flags = ["--exp_a", "--exp_t", *ROUND_SEVEN[group]]
     elif group in ROUND_SIX:
         flags = ["--exp_a", "--exp_t", *ROUND_SIX[group]]
@@ -116,11 +139,17 @@ def build_command(group, directory, args):
         flags = ["--exp_a", "--exp_t", *ROUND_THREE[group]]
     else:
         flags = [] if group == "BASE" else ["--exp_" + letter.lower() for letter in group]
+    checkpoint = getattr(args, "evaluate", None)
+    if checkpoint:
+        checkpoint = evaluation_checkpoint(group, checkpoint)
+        directory = checkpoint.parent
+    output_args = (["--evaluate", "--resume", str(checkpoint)] if checkpoint else
+                   ["--result_file", str(directory / "result.json")])
     return [
         sys.executable, "-u", "train.py", "--lr", "2e-5", "--seed", str(args.seed),
         "--model", "fine_tune_baseline_v1_train_fully",
         "--snapshot_pref", str(directory) + os.sep,
-        "--result_file", str(directory / "result.json"),
+        *output_args,
         "--n_epoch", str(args.epochs), "--train_batch_size", str(args.batch_size),
         "--val_batch_size", "32", "--test_batch_size", "32", "--val_data_type", "total",
         "--test_data_type", "total", "--test_strategy_type", "v1", "--eval_freq", "1",
@@ -259,7 +288,10 @@ def main():
     devices = select_devices(env.get("CUDA_VISIBLE_DEVICES"), min(args.gpus, len(args.groups)))
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output = Path(args.output).expanduser().resolve() / ("ABCD_" + stamp)
-    commands = {g: build_command(g, output / g, args) for g in args.groups}
+    try:
+        commands = {g: build_command(g, output / g, args) for g in args.groups}
+    except (OSError, ValueError, KeyError) as exc:
+        raise SystemExit(f"Cannot resolve evaluation checkpoint: {exc}") from exc
     print(f"Data: {data}\nWeights: {weights}\nQueue: {' -> '.join(args.groups)}")
     print(f"Independent GPU slots: {', '.join(devices)}. Batch per experiment: {args.batch_size}.")
     if "ATLR" in args.groups and args.epochs <= 3:
@@ -268,6 +300,8 @@ def main():
         print("ATFG, ATCL and ATMASK need epoch 2 for the center bank to affect training.")
     if args.epochs == 1 and set(args.groups).intersection(("R7B", "R7D")):
         print("Run distillation starts at epoch 2. At epoch 1 R7B matches AT-S4-BG and R7D matches R7C.")
+    if not args.evaluate and any(g in ROUND_EIGHT for g in args.groups):
+        print("Independent training from ImageBind. R8A/B/C/D start at epoch 2, R8E at epoch 4.")
     if args.dry_run:
         for i, (group, cmd) in enumerate(commands.items()):
             slot = (f"GPU {devices[i % len(devices)]}" if i < len(devices) or len(devices) == 1
@@ -278,6 +312,9 @@ def main():
     if args.check:
         print("Training imports, CUDA availability, input directories and weight path checked.")
         return 0
+    if args.evaluate:
+        return subprocess.run(commands[args.groups[0]], cwd=ROOT,
+                              env=dict(env, CUDA_VISIBLE_DEVICES=devices[0])).returncode
     output.mkdir(parents=True, exist_ok=False)
     plan = {"data": str(data), "weights": str(weights), "commands": commands,
             "gpus": args.gpus, "devices": devices, "gpu_by_experiment": {},
