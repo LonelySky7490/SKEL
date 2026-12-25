@@ -3,6 +3,9 @@ import time
 import random
 import re
 import json
+import shutil
+from contextlib import nullcontext
+from pathlib import Path
 from tqdm import tqdm
 import torch
 import torch.nn as nn
@@ -24,6 +27,7 @@ from einops import rearrange, repeat, reduce
 from dataloader import OVAVE_Dataset
 from config import cfg
 import round8
+import round9
 from abcd import (full_foreground_pull, fuse_similarities, hard_two_cross_entropy,
                   training_schedule, vote_stages, boundary_margin, foreground_av_contrast,
                   center_features, masked_teacher, superclass_members, scaled_event_cross_entropy,
@@ -72,27 +76,30 @@ parser.add_argument('--run_kd_weight', type=float, default=0., choices=(0., 0.05
                     help='Distill teacher margins within continuous label runs from epoch 2')
 parser.add_argument('--run_attn_weight', type=float, default=0., choices=(0., 0.01),
                     help='Supervise temporal attention within foreground runs from epoch 1')
-parser.add_argument('--round8', choices=tuple(round8.START), help='One independent AT-S4-BG variant')
+round_group = parser.add_mutually_exclusive_group()
+round_group.add_argument('--round8', choices=tuple(round8.START), help='One round-eight variant')
+round_group.add_argument('--round9', choices=round9.GROUPS, help='One round-nine variant')
 
 args = get_and_save_args(parser)
 adjust_ce = args.train_ce_scale != 1.0 or args.pure_bg_weight != 1.0
 interventions = {key for key, enabled in vars(args).items() if key.startswith('exp_') and enabled}
 at_only = interventions == {'exp_a', 'exp_t'} and not args.disable_cluster_module
+experiment = args.round9 or args.round8
 evaluation_epoch = 1
 if args.evaluate and args.resume:
-    tag = re.search(r'_(R8[A-Z])_epoch(\d+)\.pth\.tar$', os.path.basename(args.resume))
-    if tag and tag.group(1) != args.round8:
+    tag = re.search(r'_(R[89][A-Z])_epoch(\d+)\.pth\.tar$', os.path.basename(args.resume))
+    if tag and tag.group(1) != experiment:
         parser.error(f"Use run_abcd.sh {tag.group(1)} --evaluate with this checkpoint")
-    if args.round8:
+    if experiment:
         if not tag or int(tag.group(2)) < 1:
-            parser.error("Round eight evaluation needs the checkpoint's original group and epoch suffix")
+            parser.error("Evaluation needs the checkpoint's original group and epoch suffix")
         evaluation_epoch = int(tag.group(2))
-if args.round8:
+if experiment:
     if (not at_only or args.train_ce_scale != 4 or args.pure_bg_weight != .75
             or args.run_kd_weight or args.run_attn_weight or not cfg.TA.TA_ATTN_FLAG):
-        parser.error("Round eight requires only AT-S4-BG, the temporal student and the cluster module")
+        parser.error("This group requires only AT-S4-BG, the temporal student and the cluster module")
     if args.evaluate != bool(args.resume):
-        parser.error("Round eight trains from ImageBind. Only --evaluate uses --resume.")
+        parser.error("This group trains from ImageBind. Only --evaluate uses --resume.")
 if adjust_ce and not at_only:
     parser.error("Classification adjustments require only --exp_a --exp_t and the cluster module")
 if args.train_ce_scale == 6 and args.pure_bg_weight != 0.75:
@@ -251,6 +258,13 @@ def main():
     test_dataloader = DataLoader(OVAVE_Dataset(split='test', test_data_type=args.test_data_type, debug=args.debug),
                                  batch_size=args.test_batch_size, shuffle=False, num_workers=8, pin_memory=True)
 
+    seen_ids = None
+    if args.round9:
+        # Some seen classes have no positive seconds in the test split.
+        train_names = set(train_dataloader.dataset.text_list)
+        seen_ids = [i for i, name in enumerate(test_dataloader.dataset.text_list)
+                    if i != cfg.TOTAL_BG_CLASS_ID and name in train_names]
+
     mainModel = imagebind_model_fully.imagebind_huge(
         pretrained=True,
         spatial_av_attn_layer_ids=(audio_layer_ids, visual_layer_ids),
@@ -339,23 +353,41 @@ def main():
         return
 
     best_accuracy = 0
+    average = round9.WeightAverage() if args.round9 == "R9D" else None
     for epoch in range(args.n_epoch):
         logger.info(f"Epoch {epoch + 1} learning rate: {optimizer.param_groups[0]['lr']:.8g}")
         loss = train_epoch(mainModel, train_dataloader, criterion, criterion_event, criterion_center,
                            optimizer, epoch, latest_cluster_bank, latest_index_to_cluster)
 
-        if ((epoch) % args.eval_freq == 0) or (epoch == args.n_epoch - 1):
-            acc = validate_epoch(mainModel, test_dataloader, criterion, criterion_event, epoch)
-            if acc > best_accuracy:
-                best_accuracy = acc
-                logger.info(f'best average result at epoch-{epoch}: {best_accuracy:.4f}')
-                save_checkpoint(mainModel.state_dict(), top1=best_accuracy, task='FullySupervised', epoch=epoch + 1,
-                                seed=SEED)
-            elif epoch < 2:
+        if average is not None:
+            average.update(mainModel, epoch + 1)
 
-                logger.info(f'saving checkpoint for epoch-{epoch} (first 2 epochs, acc: {acc:.4f})')
-                save_checkpoint(mainModel.state_dict(), top1=acc, task='FullySupervised', epoch=epoch + 1,
-                                seed=SEED)
+        if ((epoch) % args.eval_freq == 0) or (epoch == args.n_epoch - 1):
+            if average is not None:
+                raw_dir = Path(args.snapshot_pref) / "D-raw"
+                raw_dir.mkdir(exist_ok=True)
+                if average.count >= 2:
+                    with round9.isolated_evaluation(test_dataloader, next(mainModel.parameters()).device):
+                        validate_epoch(mainModel, test_dataloader, criterion, criterion_event, epoch,
+                                       raw_dir=raw_dir, seen_ids=seen_ids)
+                logger.info(f"R9D epoch={epoch + 1} averaged_snapshots={average.count}")
+
+            # The checkpoint must contain exactly the parameters used for this score.
+            with average.installed(mainModel) if average is not None else nullcontext():
+                acc = validate_epoch(mainModel, test_dataloader, criterion, criterion_event, epoch,
+                                     seen_ids=seen_ids)
+                if average is not None and average.count < 2 and args.result_file:
+                    for filename in ("epoch_metrics.csv", f"predictions_{epoch + 1:02d}.npz"):
+                        shutil.copyfile(Path(args.snapshot_pref) / filename, raw_dir / filename)
+                improved = acc > best_accuracy
+                if improved:
+                    best_accuracy = acc
+                    logger.info(f'best average result at epoch-{epoch}: {best_accuracy:.4f}')
+                elif epoch < 2:
+                    logger.info(f'saving checkpoint for epoch-{epoch} (first 2 epochs, acc: {acc:.4f})')
+                if improved or epoch < 2:
+                    save_checkpoint(mainModel.state_dict(), top1=acc, task='FullySupervised', epoch=epoch + 1,
+                                    seed=SEED)
 
         if args.disable_cluster_module:
             latest_cluster_bank = None
@@ -381,7 +413,7 @@ def _gradient_norm(term, tensors):
     return torch.stack([grad.square().sum() for grad in grads]).sum().sqrt().item()
 
 
-def log_round8(group, epoch, step, loss, inputs, stats, labels=None):
+def log_term(group, epoch, step, loss, inputs, stats, labels=None):
     # Sampled score/prompt gradients do not accumulate in model parameters.
     grad, = torch.autograd.grad(loss, inputs, retain_graph=True)
     stats["grad_norm"] = grad.norm()
@@ -431,9 +463,12 @@ def temporal_training_terms(embeddings, teacher, labels, epoch, n_iter):
 def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_center, optimizer, epoch,
                 cluster_bank=None, index_to_cluster=None):
     variant = round8.active(args.round8, epoch + 1)
-    if args.round8:
-        logger.info(f"{args.round8} epoch={epoch + 1} active={variant or 'AT-S4-BG'}")
-        if variant and cluster_bank is None:
+    terms = round9.training_terms(args.round9, epoch + 1)
+    train_agreement = variant == "R8D" or "R9A" in terms
+    if experiment:
+        active = variant or "+".join(terms) or "AT-S4-BG"
+        logger.info(f"{experiment} epoch={epoch + 1} active={active}")
+        if (variant or terms) and cluster_bank is None:
             raise RuntimeError("Missing cluster bank after the warm-up epoch")
     batch_time = AverageMeter()
     losses = AverageMeter()
@@ -510,6 +545,8 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
 
         if args.run_attn_weight:
             embeddings = model(inputs, return_temporal_attention=True)
+        elif "R9F" in terms:
+            embeddings = model(inputs, return_temporal_inputs=True)
         else:
             embeddings = model(inputs)
 
@@ -522,9 +559,9 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
                 embeddings['audio_student'], embeddings['audio'], valid_cl_mask_a, keep_center_mask_a)
 
         sample = n_iter % args.print_iter_freq == 0
-        detail = {} if sample and variant == "R8D" else None
+        detail = {} if sample and train_agreement else None
         pred_logits, _, _, _ = classification_scores(
-            embeddings, cfg.TRAIN_BG_CLASS_ID, agreement=variant == "R8D", evidence=detail)
+            embeddings, cfg.TRAIN_BG_CLASS_ID, agreement=train_agreement, evidence=detail)
         if torch.sum(pred_logits.isnan()) > 0: continue
 
         if variant == "R8E":
@@ -539,12 +576,12 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         else:
             loss = criterion_event(pred_logits.permute(0, 2, 1), full_labels)
         event_ce = loss.detach()
-        if sample and variant in ("R8D", "R8E"):
+        if sample and (train_agreement or variant == "R8E"):
             if detail is not None:
                 delta = detail["bg_delta"]
                 stats = {"valid": detail["av_valid"].sum(), "lower_bg": delta.gt(0).sum(),
                          "raise_bg": delta.lt(0).sum(), "delta": delta.mean()}
-            log_round8(variant, epoch, n_iter, loss, pred_logits, stats, full_labels)
+            log_term(variant or "R9A", epoch, n_iter, loss, pred_logits, stats, full_labels)
 
         if args.exp_edge:
             edge_loss = boundary_margin(pred_logits, full_labels, cfg.TRAIN_BG_CLASS_ID)
@@ -585,6 +622,11 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
             p_visual = selected_prompts[:, 0, :]
             p_audio = selected_prompts[:, 1, :]
 
+            if "R9I" in terms:
+                old_v, old_a = v_bg_avg, a_bg_avg
+                v_bg_avg, a_bg_avg, eligible = round9.cross_modal_negatives(
+                    v_feat, a_feat, embeddings["text"], full_labels, category_labels, bg_id, old_v, old_a)
+
             sim_v_pos = F.cosine_similarity(p_visual, v_fg_avg, dim=-1)
             sim_v_neg = F.cosine_similarity(p_visual, v_bg_avg, dim=-1)
 
@@ -612,6 +654,16 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
                 )
             guide_term = 0.1071 * guide_loss
             loss = loss + guide_term
+            if "R9I" in terms and sample:
+                with torch.no_grad():
+                    before = F.cosine_similarity(p_visual, old_v) + F.cosine_similarity(p_audio, old_a)
+                    count = eligible.sum()
+                    stats = {"eligible": count, "mixed": valid_contrastive_mask.sum(),
+                             "before": (before * eligible).sum() / (2 * count.clamp_min(1)),
+                             "after": ((sim_v_neg + sim_a_neg) * eligible).sum() / (2 * count.clamp_min(1))}
+                log_term("R9I", epoch, n_iter, guide_term, all_class_prompts, stats)
+        elif "R9I" in terms:
+            raise RuntimeError("R9I requires the projected prompts")
 
         loss_cl_v = torch.tensor(0.0).cuda()
         loss_cl_a = torch.tensor(0.0).cuda()
@@ -643,24 +695,40 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
         loss = loss + loss_kd
 
         student_scores = None
-        if variant in ("R8A", "R8B"):
+        if variant in ("R8A", "R8B") or (terms and args.round9 in round9.STUDENT_TERMS):
             # Reuse the same student features. No text or teacher gradients from these terms.
             inputs_kd = dict(embeddings, text=embeddings['text'].detach())
             student = classification_scores(inputs_kd, bg_id, student=True)[0]
-            if variant == "R8A":
+            if "R9E" in terms:
+                term, stats = round9.coverage_loss(student, full_labels, bg_id, args.pure_bg_weight)
+            elif "R9G" in terms or "R9H" in terms:
+                term, stats = round9.target_term(
+                    student, pred_logits, full_labels, category_labels, bg_id, args.pure_bg_weight,
+                    gated="R9H" in terms)
+            elif "R9J" in terms:
+                term, stats = round9.rival_loss(student, full_labels, category_labels, bg_id)
+            elif variant == "R8A":
                 term, stats = round8.foreground_distillation(
                     pred_logits, student, full_labels, bg_id, args.pure_bg_weight)
             else:
                 term, stats = round8.pair_ranking(student, full_labels, bg_id, args.pure_bg_weight)
             if sample:
-                log_round8(variant, epoch, n_iter, term, student, stats, full_labels)
+                log_term(experiment, epoch, n_iter, term, student, stats, full_labels)
             loss = loss + term
             student_scores = student.detach()
-        elif variant == "R8C":
+        elif "R9F" in terms:
+            temporal = model.module if hasattr(model, "module") else model
+            term, restored, stats = round9.masked_recovery(
+                temporal.temporal_av_layer, embeddings, full_labels, bg_id, args.pure_bg_weight,
+                seed=SEED + epoch * len(train_dataloader) + n_iter)
+            if sample:
+                log_term("R9F", epoch, n_iter, term, restored, stats)
+            loss = loss + term
+        if variant == "R8C" or "R9B" in terms:
             term, stats = round8.prompt_contrast(
                 embeddings["prompts_proj"], embeddings["vision"], embeddings["audio"], full_labels, bg_id)
             if sample:
-                log_round8(variant, epoch, n_iter, term, embeddings["prompts_proj"], stats)
+                log_term(variant or "R9B", epoch, n_iter, term, embeddings["prompts_proj"], stats)
             loss = loss + term
         if args.run_attn_weight or (args.run_kd_weight and epoch >= 1):
             extra, student_scores = temporal_training_terms(
@@ -707,7 +775,7 @@ def train_epoch(model, train_dataloader, criterion, criterion_event, criterion_c
                     student_miss = (student_scores.argmax(-1).eq(bg) & fg).sum().item()
                     fg_count = fg.sum().item()
                     guide_value = guide_term.item() if guide_term is not None else 0.0
-                    if args.round8:
+                    if experiment:
                         bg_counts = {}
                         for key, mask in round8.regions(full_labels, bg).items():
                             if key != "fg":
@@ -777,11 +845,12 @@ def classification_scores(outputs, bg_id, *, student=False, agreement=False, evi
 
 
 @torch.no_grad()
-def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eval_only=False):
+def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eval_only=False, *, raw_dir=None,
+                   seen_ids=None):
     report_batches = [] if args.result_file and not eval_only else None
     agreement = round8.active(args.round8, epoch + 1) == "R8D"
-    if args.round8:
-        logger.info(f"Evaluate {args.round8} epoch={epoch + 1} agreement={agreement}")
+    if experiment:
+        logger.info(f"Evaluate {'D-raw' if raw_dir else experiment} epoch={epoch + 1} agreement={agreement}")
     evidence_batches = []
     batch_time = AverageMeter()
     losses = AverageMeter()
@@ -812,7 +881,7 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
 
         outputs = model(inputs)
 
-        detail = {} if args.round8 and report_batches is not None else None
+        detail = {} if experiment and report_batches is not None else None
         pred_logits, before_vote, voted, guarded = classification_scores(
             outputs, cfg.TOTAL_BG_CLASS_ID, agreement=agreement, evidence=detail)
 
@@ -829,6 +898,10 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
                     pred_logits, full_labels, cfg.TOTAL_BG_CLASS_ID, before_vote,
                     voted if args.exp_n else None, guarded if args.exp_path else None))
                 if detail is not None:
+                    if args.round9:
+                        top_fg = pred_logits.clone()
+                        top_fg[..., cfg.TOTAL_BG_CLASS_ID] = -torch.inf
+                        detail["top_fg_id"] = top_fg.argmax(-1)
                     evidence_batches[-1].update({key: value.cpu().numpy() for key, value in detail.items()})
                 top = pred_logits.topk(2, dim=-1).values
                 report_batches.append((np.asarray(vid_name, dtype=str), pred_logits.argmax(-1).cpu().numpy(),
@@ -850,12 +923,12 @@ def validate_epoch(model, val_dataloader, criterion, criterion_event, epoch, eva
 
 
     logger.info(
-        f"\tEvaluation results (acc): {accuracy.avg:.4f}\t (Segment-level F1score): {seg_fscore.avg:.4f}\t (Event-level F1score): {eve_fscore.avg:.4f}"
+        f"\t{'D-raw' if raw_dir else 'Evaluation'} results (acc): {accuracy.avg:.4f}\t (Segment-level F1score): {seg_fscore.avg:.4f}\t (Event-level F1score): {eve_fscore.avg:.4f}"
     )
     if report_batches:
-        save_epoch_report(args.snapshot_pref, epoch + 1, report_batches,
+        save_epoch_report(raw_dir or args.snapshot_pref, epoch + 1, report_batches,
                           val_dataloader.dataset.split_meta_df, cfg.TOTAL_BG_CLASS_ID,
-                          (accuracy.avg, seg_fscore.avg, eve_fscore.avg), evidence_batches)
+                          (accuracy.avg, seg_fscore.avg, eve_fscore.avg), evidence_batches, seen_ids=seen_ids)
     return (accuracy.avg + seg_fscore.avg + eve_fscore.avg) / 3
 
 
@@ -915,7 +988,7 @@ def save_checkpoint(state_dict, top1, task, epoch, seed):
     timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     stem = os.path.join(args.snapshot_pref, f'task_{task}_best_model_{timestamp}')
     # Keep a plain state_dict and carry the scoring phase in the filename.
-    suffix = f'_{args.round8}_epoch{epoch:02d}' if args.round8 else ''
+    suffix = f'_{experiment}_epoch{epoch:02d}' if experiment else ''
     model_name = stem + suffix + '.pth.tar'
     # Fast runs can save an extra early checkpoint in the same second as the best.
     if os.path.exists(model_name):

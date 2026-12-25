@@ -441,7 +441,7 @@ class ImageBindModel(nn.Module):
             return centers + torch.randn_like(centers) * scale * mask
         return centers
 
-    def forward(self, inputs, *, return_temporal_attention=False):
+    def forward(self, inputs, *, return_temporal_attention=False, return_temporal_inputs=False):
         outputs = {}
         inputs_temp = {}
         reduce_flag = {}
@@ -595,6 +595,9 @@ class ImageBindModel(nn.Module):
         outputs['audio_features_for_cl'] = outputs['audio_raw']
 ## 2. Student ImageBind -> ()
         if self.tattn_flag:
+            if self.training and return_temporal_inputs:
+                # R9F needs the original pre-attention features, before L2 normalization.
+                outputs['temporal_inputs'] = (audio_ib_feat.detach(), vision_ib_feat.detach())
             attention_logits = [] if self.training and return_temporal_attention else None
             audio_student, vision_student = self.temporal_av_layer(
                 audio_ib_feat, vision_ib_feat, attention_logits=attention_logits)

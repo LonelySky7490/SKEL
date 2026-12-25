@@ -24,7 +24,7 @@ GROUPS = ["R8B", "R8D", "R8C", "R8A", "R8E"]
 
 
 class Queue(unittest.TestCase):
-    def test_default_serial_and_standalone_commands(self):
+    def test_explicit_serial_and_standalone_commands(self):
         with tempfile.TemporaryDirectory(prefix="skel eight ") as tmp:
             path = Path(tmp).resolve()
             (path / "train.py").write_text("""
@@ -38,7 +38,7 @@ Path('busy').unlink()
 """)
             with patch.object(runner, "ROOT", path), patch.object(runner, "check_environment"), \
                     patch.dict(os.environ, CUDA_VISIBLE_DEVICES="3,7"), \
-                    patch.object(sys, "argv", ["runner", "--output", tmp]), \
+                    patch.object(sys, "argv", ["runner", *GROUPS, "--output", tmp]), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(runner.main(), 0)
             folder, = path.glob("ABCD_*")

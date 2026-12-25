@@ -9,12 +9,12 @@
 进入项目根目录，激活原环境，按 [README](README.md#服务器启动) 配置 `SKEL_DATA_DIR`、`SKEL_IMAGEBIND` 后执行下面三条命令。
 
 ```bash
-bash run_abcd.sh --dry-run
-bash run_abcd.sh --check
-bash run_abcd.sh
+bash run_abcd.sh R8B R8D R8C R8A R8E --dry-run
+bash run_abcd.sh R8B R8D R8C R8A R8E --check
+bash run_abcd.sh R8B R8D R8C R8A R8E
 ```
 
-默认单卡串行 **R8B → R8D → R8C → R8A → R8E**。共 5 个独立训练进程，每次重新载入原始 ImageBind Huge 权重，重新初始化优化器、学习率调度与聚类状态，完整训练 5 个 epoch。每个进程使用相同的种子，按各自轮次启用一项改动。单跑与排队使用相同的启动参数。不同 GPU 和运行环境仍可能出现数值波动。
+从第九轮起需要显式传入上面的五个组名。按给定顺序单卡串行 **R8B → R8D → R8C → R8A → R8E**。共 5 个独立训练进程，每次重新载入原始 ImageBind Huge 权重，重新初始化优化器、学习率调度与聚类状态，完整训练 5 个 epoch。每个进程使用相同的种子，按各自轮次启用一项改动。单跑与排队使用相同的启动参数。不同 GPU 和运行环境仍可能出现数值波动。
 
 | 单独训练 | 第 1 轮 | 第 2–3 轮 | 第 4–5 轮 | 评测变化 |
 |---|---|---|---|---|
@@ -24,7 +24,7 @@ bash run_abcd.sh
 | `bash run_abcd.sh R8A` | 基线 | 前景段蒸馏 | 前景段蒸馏 | 无 |
 | `bash run_abcd.sh R8E` | 基线 | 基线 | 背景减权 | 无 |
 
-本轮不复用前几轮权重，暂缓 R8F，默认队列不包含额外基线。需要独立复跑对照时用 `bash run_abcd.sh AT-S4-BG`。训练中断后可用 `bash run_abcd.sh R8C R8A R8E` 从头重跑指定的三组。每次训练都有独立时间戳目录。
+本轮不复用前几轮权重，暂缓 R8F，上述队列不包含额外基线。需要独立复跑对照时用 `bash run_abcd.sh AT-S4-BG`。训练中断后可用 `bash run_abcd.sh R8C R8A R8E` 从头重跑指定的三组。每次训练都有独立时间戳目录。
 
 ### 保持不变的设置
 

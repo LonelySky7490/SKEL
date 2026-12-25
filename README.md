@@ -1,29 +1,19 @@
-# SKEL 6.3astra · 第八轮独立单卡实验
+# SKEL 6.3astra · 第九轮十组单卡实验
 
-在服务器的项目根目录激活原训练环境，运行 **`bash run_abcd.sh`**。默认只用第一张可见卡，依次训练 **R8B → R8D → R8C → R8A → R8E**。每组都是一个新进程，从原始 ImageBind Huge 权重开始，随机种子 54321，各跑 5 个 epoch，共 25 个。组间不复用模型、优化器、聚类结果或前几轮的训练状态。
+激活原有训练环境，在本项目根目录运行 **`bash run_abcd.sh`**。默认顺序为 **R9D → R9A → R9B → R9C → R9G → R9H → R9J → R9E → R9I → R9F**。使用第一张可见 GPU，一次只运行一个实验。每组从 ImageBind Huge 权重独立启动，训练 5 轮，共 50 个训练轮次。组间不复用优化器、中心库或训练状态。
 
-| 顺序 | 单独训练命令 | 相对第六轮 AT-S4-BG 的改动 | 开始生效 |
-|---|---|---|---|
-| 1 | `bash run_abcd.sh R8B` | 学生前景与背景成对排序 | 第 2 轮 |
-| 2 | `bash run_abcd.sh R8D` | 同一秒的音画类别一致性调整背景分数 | 第 2 轮，含评测 |
-| 3 | `bash run_abcd.sh R8C` | 全程事件与易混淆纯背景共同指导 PSE 提示词 | 第 2 轮 |
-| 4 | `bash run_abcd.sh R8A` | 仅对连续前景段追加教师间隔蒸馏 | 第 2 轮 |
-| 5 | `bash run_abcd.sh R8E` | 降低高置信正确背景秒的分类权重 | 第 4 轮 |
-
-使用完整组名。单字母 A、B、C、D 仍指第一轮。基线复跑与 R8F 均不在本轮队列中。第六轮、七轮等历史组仍可显式运行。
-
-[本轮实现、统计口径及复测](ROUND8.md) · [第七轮](ROUND7.md) · [第六轮](ROUND6.md) · [第五轮](ROUND5.md) · [第四轮](ROUND4.md) · [第三轮](ROUND3.md) · [队列](run_experiments.py) · [训练入口](train.py)
+[第九轮原理与验收](ROUND9.md) · [队列](run_experiments.py) · [训练入口](train.py) · [训练改动](round9.py) · [第八轮](ROUND8.md) · [第七轮](ROUND7.md) · [第六轮](ROUND6.md) · [第五轮](ROUND5.md) · [第四轮](ROUND4.md) · [第三轮](ROUND3.md)
 
 ## 服务器启动
 
-使用 Git 时先更新实验分支。使用 ZIP 时进入解压后包含 `run_abcd.sh` 的目录，跳过本段。
+若使用 Git，在服务器仓库根目录切换并更新分支。若使用压缩包，进入新解压目录 `SKEL_6.3astra_ABCD`，跳过这一步。
 
 ```bash
 git switch SKEL-6.3astra
 git pull --ff-only origin SKEL-6.3astra
 ```
 
-沿用原训练环境和路径。上轮服务器使用以下配置，其他机器请换成实际路径。
+以下示例沿用此前服务器的路径。数据和预训练权重沿用原文件，换机器时按实际路径修改。`PYTHON` 可指定原环境的解释器。
 
 ```bash
 export SKEL_DATA_DIR="/home/liuchi/OV-AVEL/ovave_dataset_preprocessed"
@@ -32,69 +22,90 @@ bash run_abcd.sh --dry-run
 bash run_abcd.sh --check
 ```
 
-`--dry-run` 只预览队列。确认五条命令在同一张卡上，均有 `--exp_a --exp_t --train_ce_scale 4 --pure_bg_weight 0.75`，没有 `--resume`。`--check` 检查训练入口依赖、train/test 下的 audio、video 目录、权重文件和 CUDA 分配，未加载完整权重和数据。也可传 `--data-dir`、`--weights`，或用 `PYTHON=/path/to/python bash run_abcd.sh` 选择解释器。
+`--dry-run` 只打印命令。核对队列有十条、GPU 只有一张、均有 `--exp_a --exp_t --train_ce_scale 4 --pure_bg_weight 0.75` 和独立的 `--round9` 组名。`--check` 检查路径、训练依赖导入和 CUDA 分配，不加载完整模型或音视频。也可以传 `--data-dir` 和 `--weights`。原环境需要保留 train、val、test 数据及项目内标注文件。
 
-### 一次跑完五组
+### 连续训练十组
 
-前台运行和后台运行任选一种。集群已分配设备时保留现有的 `CUDA_VISIBLE_DEVICES`。手动指定空闲卡可用 `CUDA_VISIBLE_DEVICES=0 bash run_abcd.sh`。
+前台执行下面一条命令。集群已分配 GPU 时保留当前可见设备设置。若手动使用空闲的第二张卡，可执行 `CUDA_VISIBLE_DEVICES=1 bash run_abcd.sh`。
 
 ```bash
 bash run_abcd.sh
 ```
 
-后台运行适合退出终端。按 Ctrl+C 只结束 `tail`。
+需要退出终端时可改为后台启动。只选一种启动方式，避免重复训练。
 
 ```bash
-log="round8_$(date +%Y%m%d_%H%M%S).log"
+log="round9_$(date +%Y%m%d_%H%M%S).log"
 nohup bash run_abcd.sh > "$log" 2>&1 &
 echo "PID=$! LOG=$log"
 tail -f "$log"
 ```
 
-按上两轮同一台服务器实测，每组约 191 分钟，五组预计约 16 小时。额外排队、磁盘写入与新损失的开销可能延长总用时。脚本不会按时钟提前停止。若每份权重仍约 4.92 GB，最多 25 份约 123 GB，建议预留至少 130 GB。
+按第八轮每组约 191 分钟估算，十组约 31 小时 50 分钟，另有 R9D 两次额外评测和 R9F 额外时序计算，单卡可预留约 **33–35 小时**。用时取决于实际设备与 I/O。若一份完整权重约 4.92 GB，按每组最多五份计算，十组最多约 246 GB。建议为新结果预留约 260 GB 或更多可用空间。`--output /path/to/results` 可以更换输出父目录。
 
-### 单独训练和补跑
+### 单组训练
+
+每一行都是独立命令。使用完整组名，单字母 A、B、C、D 仍然表示第一轮。
+
+| 命令 | 实验 | 生效轮次 |
+|---|---|---|
+| `bash run_abcd.sh R9A` | 教师训练时修正背景，学生评测不用修正 | E2–E5 |
+| `bash run_abcd.sh R9B` | 短期困难背景提示引导 | E2–E3 |
+| `bash run_abcd.sh R9C` | 同时检验 A 和 B | E2–E3 两项，E4–E5 仅 A |
+| `bash run_abcd.sh R9D` | 参数平均，同次记录原始基线 | E3 开始累计，E4 起用平均权重评测 |
+| `bash run_abcd.sh R9E` | 学生逐视频软 Dice 覆盖损失 | E2–E5 |
+| `bash run_abcd.sh R9F` | 局部遮挡后恢复教师表示 | E2–E5 |
+| `bash run_abcd.sh R9G` | 目标与背景分差监督，原 TGT | E2–E5 |
+| `bash run_abcd.sh R9H` | 教师筛选分差监督，原 TGT-KD | E2–E5 |
+| `bash run_abcd.sh R9I` | 音画互选同片困难背景 | E2–E5 |
+| `bash run_abcd.sh R9J` | 片内三个竞争前景类 | E2–E5 |
+
+单组和队列使用相同训练参数。每次训练创建新的时间戳目录。若一组报错退出，队列继续剩余组，最后以非零状态报告失败。按实际完成情况指定待补组，重新训练从第 1 轮开始。
 
 ```bash
-bash run_abcd.sh R8D                     # 只训练 R8D
-bash run_abcd.sh R8C R8A R8E             # 按给定顺序补跑
-bash run_abcd.sh AT-S4-BG                # 单独复跑第六轮基线
-bash run_abcd.sh R7A R7B R7C R7D         # 第七轮
-bash run_abcd.sh AT AT-S4 AT-BG AT-S4-BG # 第六轮
+bash run_abcd.sh R9I R9F               # 按给定顺序补跑
+bash run_abcd.sh AT-S4-BG             # 独立重跑第六轮基线
+bash run_abcd.sh R8B R8D R8C R8A R8E # 第八轮
+bash run_abcd.sh R7A R7B R7C R7D     # 第七轮
 ```
-
-每次启动训练都创建新的 `ExpResults/ABCD_时间戳/`，也可用 `--output` 指定父目录。单组报错退出后队列继续下一组，结束时统一返回非零状态。重跑任何组都从头开始。第一轮只有基线，R8E 前三轮也只有基线。调试时只跑一轮无法验证新增效果。
 
 ## 输出与复测
 
-| 文件 | 内容 |
-|---|---|
-| `plan.json` | 训练命令、路径和所分配的 GPU |
-| `summary.csv` | 每组状态、最佳轮次、百分制 Avg、分项、对应权重文件名 |
-| 各组 `console.log` 与 `result.json` | 训练详情与未舍入的最佳值（0–1） |
-| 各组 `epoch_metrics.csv` | 每轮总分、分组表现、背景误差、同一权重下的修复与破坏数量 |
-| 各组 `predictions_01.npz` 等 | 逐秒预测、真值、类别划分、两路候选、修正前预测和背景间隔 |
+结果默认写入 `ExpResults/ABCD_时间戳/`。按训练时打印的 `Results` 路径查找。
 
-**只复测一组的最佳权重**，将 `run` 换成本次输出目录，目录内应有 `summary.csv`。每次执行下面任一条复测命令，只加载指定组，不启动训练。
+| 文件 | 用途 |
+|---|---|
+| `plan.json` | 实际启动命令、输入路径和 GPU 分配 |
+| `summary.csv` | 各组成功状态、最佳轮次、百分制分项及最佳文件名，每完成一组更新一次 |
+| `R9*/console.log`、`result.json` | 训练日志及未舍入的最佳 Avg（0–1） |
+| `R9*/epoch_metrics.csv`、`predictions_XX.npz` | 逐轮指标及逐秒证据，含前景第一类别 `top_fg_id` |
+| `R9D/D-raw/` | 对照的五轮指标与预测，不参与 D 组选轮，不另存完整基线模型 |
+
+复测时把 `run` 换成包含 `summary.csv` 的真实运行目录。在同一服务器环境中任选一组执行，只加载其最佳模型。单组训练产生的运行目录也可使用。
 
 ```bash
 run="ExpResults/ABCD_实际时间戳"
-bash run_abcd.sh R8B --evaluate "$run"
-bash run_abcd.sh R8D --evaluate "$run"
-bash run_abcd.sh R8C --evaluate "$run"
-bash run_abcd.sh R8A --evaluate "$run"
-bash run_abcd.sh R8E --evaluate "$run"
+bash run_abcd.sh R9A --evaluate "$run"
+bash run_abcd.sh R9B --evaluate "$run"
+bash run_abcd.sh R9C --evaluate "$run"
+bash run_abcd.sh R9D --evaluate "$run"
+bash run_abcd.sh R9E --evaluate "$run"
+bash run_abcd.sh R9F --evaluate "$run"
+bash run_abcd.sh R9G --evaluate "$run"
+bash run_abcd.sh R9H --evaluate "$run"
+bash run_abcd.sh R9I --evaluate "$run"
+bash run_abcd.sh R9J --evaluate "$run"
 ```
 
-也可以直接指定保留的某一份权重。保留原始文件名中的组名和轮次。R8D 第 1 轮复测自动关闭修正，第 2 轮起自动开启。组名不符或缺少轮次会报错。复测沿用数据、预训练权重环境变量，也可以重复传入原路径参数。
+也可以直接指定保留的模型文件，保留文件名中的组别和轮次。R9D 存的是当时实际评测的完整权重，复测无需其他轮的文件，也不再次平均。复测结果打印到终端和独立的 Eval 日志，原训练汇总与逐秒文件保持不变。
 
 ```bash
-bash run_abcd.sh R8D --evaluate "$run/R8D/task_FullySupervised_best_model_实际时间戳_R8D_epoch02.pth.tar"
+bash run_abcd.sh R9D --evaluate "$run/R9D/task_FullySupervised_best_model_实际时间戳_R9D_epoch04.pth.tar"
 ```
 
-沿用种子 54321、K-Means 随机状态 42、Adam 初始学习率 2e-5、批大小 32、梯度裁剪 0.8、K=10、中心丢弃率 0.7、提示词 M=4。每轮使用 total / v1 评测，按测试集 Acc、Segment F1、Event F1 均值选轮。前两轮可能额外保存权重。回传结果时保留 CSV、日志、JSON 和 NPZ，权重可留在服务器。
+沿用种子 54321、K-Means 随机状态 42、Adam 初始学习率 2e-5、批大小 32、梯度裁剪 0.8、K=10、中心丢弃率 0.7、提示词 M=4。继续按原 total / v1 流程，每轮在测试集评测，取 Acc、Segment F1 和 Event F1 的平均值选最佳轮。前两轮可能另存权重。分析日志时以 `summary.csv` 的最佳文件名为准。回传结果请保留 CSV、JSON、日志及 NPZ，完整权重可留在服务器复测。
 
-开发测试使用 `python -m unittest -v test_abcd test_round3 test_round4 test_parallel test_round5 test_round6 test_round7 test_round8`。
+开发测试可执行 `python -m unittest -v test_*.py`。
 
 ---
 

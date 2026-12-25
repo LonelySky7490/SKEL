@@ -119,7 +119,34 @@ def competition_diagnostics(pred, truth, bg, extra):
     return row
 
 
-def save_epoch_report(directory, epoch, batches, meta, bg, total, evidence_batches=None):
+def round9_diagnostics(pred, truth, bg, split, extra, seen_ids):
+    """All counts are computed after prediction and never participate in training."""
+    fg = truth != bg
+    miss = fg & (pred == bg)
+    top = extra["true_score"] > extra["best_other_fg_score"]
+    wrong = fg & (pred != bg) & (pred != truth)
+    same_wrong = (pred[:, :, None] == pred[:, None, :]) & wrong[:, None, :]
+    repeated = wrong & (same_wrong.sum(axis=-1) >= 2)
+    middle = ((truth[:, :-2] == truth[:, 1:-1]) & (truth[:, 2:] == truth[:, 1:-1])
+              & (pred[:, :-2] == truth[:, :-2]) & (pred[:, 2:] == truth[:, 2:]))
+    event_id = np.where(fg, truth, bg + 1).min(1)
+    pauses = ~fg & fg.any(1, keepdims=True)
+    unseen = (split == "open")[:, None]
+    if seen_ids is None:
+        raise ValueError("R9 diagnostics require seen IDs from the training vocabulary")
+    return {
+        "unseen_full_topfg_missed": int((unseen[:, 0] & (fg & top).all(1) & miss.any(1)).sum()),
+        "fg_holes_to_bg": int((middle & miss[:, 1:-1]).sum()),
+        "fg_holes_to_wrong": int((middle & wrong[:, 1:-1]).sum()),
+        "pause_to_event": int((pauses & (pred == event_id[:, None])).sum()),
+        "wrong_fg_seconds": int(wrong.sum()),
+        "repeated_wrong_fg_seconds": int(repeated.sum()),
+        "constant_wrong_fg_videos": int((wrong.all(1) & (pred == pred[:, :1]).all(1)).sum()),
+        "unseen_to_seen_seconds": int((wrong & unseen & np.isin(pred, seen_ids)).sum()),
+    }
+
+
+def save_epoch_report(directory, epoch, batches, meta, bg, total, evidence_batches=None, *, seen_ids=None):
     """Save the per-video evidence and append one summary row per evaluation."""
     ids, pred, truth, margin, seg, event = (np.concatenate(parts) for parts in zip(*batches))
     by_id = dict(zip(meta["vid_name"], meta["cls_type"]))
@@ -150,6 +177,8 @@ def save_epoch_report(directory, epoch, batches, meta, bg, total, evidence_batch
     if "pre_bg_pred" in extra:
         count_changes("bg_rule", extra["pre_bg_pred"], pred)
         row.update(competition_diagnostics(pred, truth, bg, extra))
+    if "top_fg_id" in extra:
+        row.update(round9_diagnostics(pred, truth, bg, split, extra, seen_ids))
     if "pre_vote_pred" in extra:
         count_changes("vote", extra["pre_vote_pred"], pred)
     if "atv_pred" in extra:

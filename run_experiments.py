@@ -47,7 +47,9 @@ ROUND_SEVEN = {
     "R7D": (*ROUND_SIX["AT-S4-BG"], "--run_kd_weight", "0.05", "--run_attn_weight", "0.01"),
 }
 ROUND_EIGHT = ("R8B", "R8D", "R8C", "R8A", "R8E")
-DEFAULT_GROUPS = ROUND_EIGHT
+ROUND_NINE = ("R9D", "R9A", "R9B", "R9C", "R9G", "R9H", "R9J", "R9E", "R9I", "R9F")
+RETEST_GROUPS = ROUND_NINE + ROUND_EIGHT
+DEFAULT_GROUPS = ROUND_NINE
 ROUND_TWO = ("AT", "AH", "ATH", "AC")
 METRICS = ("acc_pct", "seg_f1_pct", "event_f1_pct")
 FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
@@ -57,11 +59,11 @@ FIELDS = ("experiment", "status", "exit_code", "best_epoch", "best_avg_pct",
 def group_name(text):
     name = text.upper()
     if name == "BASE" or any(name in groups for groups in
-                              (ROUND_EIGHT, ROUND_SEVEN, ROUND_SIX, ROUND_FIVE, ROUND_FOUR, ROUND_THREE, ROUND_TWO)):
+                              (ROUND_NINE, ROUND_EIGHT, ROUND_SEVEN, ROUND_SIX, ROUND_FIVE, ROUND_FOUR, ROUND_THREE, ROUND_TWO)):
         return name
     if not name or len(set(name)) != len(name) or set(name) - set("ABCD"):
         raise argparse.ArgumentTypeError(
-            "Use R8B, R8D, R8C, R8A, R8E, R7A, R7B, R7C, R7D, AT, AT-S4, AT-BG, AT-S4-BG, ATDIV, ATFG, ATCL, ATMASK, "
+            "Use R9A through R9J, R8B, R8D, R8C, R8A, R8E, R7A, R7B, R7C, R7D, AT, AT-S4, AT-BG, AT-S4-BG, ATDIV, ATFG, ATCL, ATMASK, "
             "ATVN, ATVNE, ATVNS, ATVNP, ATC10, ATLR, ATV, ATX, AH, ATH, AC, "
             "BASE or a first-round ABCD combination")
     return "".join(sorted(name))
@@ -82,15 +84,15 @@ def parse_args():
     parser.add_argument("--weights", default=os.getenv("SKEL_IMAGEBIND", str(default_weights)))
     parser.add_argument("--output", default="ExpResults", help="parent for unique run directories")
     parser.add_argument("--evaluate", type=Path, metavar="RUN_OR_CHECKPOINT",
-                        help="evaluate a single round-eight group using its run directory or checkpoint")
+                        help="evaluate a single round-eight or round-nine group using its run directory or checkpoint")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="print commands without writing or training")
     mode.add_argument("--check", action="store_true", help="check prerequisites only")
     args = parser.parse_args()
     if len(set(args.groups)) != len(args.groups):
         parser.error("Duplicate experiment in queue")
-    if args.evaluate and (len(args.groups) != 1 or args.groups[0] not in ROUND_EIGHT):
-        parser.error("--evaluate needs exactly one group from " + ", ".join(ROUND_EIGHT))
+    if args.evaluate and (len(args.groups) != 1 or args.groups[0] not in RETEST_GROUPS):
+        parser.error("--evaluate needs exactly one group from " + ", ".join(RETEST_GROUPS))
     if min(args.epochs, args.batch_size) < 1 or not 0 <= args.seed < 2**32:
         parser.error("epochs and batch-size must be positive, seed must be in [0, 2**32)")
     return args
@@ -125,7 +127,9 @@ def evaluation_checkpoint(group, source):
 
 
 def build_command(group, directory, args):
-    if group in ROUND_EIGHT:
+    if group in ROUND_NINE:
+        flags = ["--exp_a", "--exp_t", *ROUND_SIX["AT-S4-BG"], "--round9", group]
+    elif group in ROUND_EIGHT:
         flags = ["--exp_a", "--exp_t", *ROUND_SIX["AT-S4-BG"], "--round8", group]
     elif group in ROUND_SEVEN:
         flags = ["--exp_a", "--exp_t", *ROUND_SEVEN[group]]
@@ -300,6 +304,9 @@ def main():
         print("ATFG, ATCL and ATMASK need epoch 2 for the center bank to affect training.")
     if args.epochs == 1 and set(args.groups).intersection(("R7B", "R7D")):
         print("Run distillation starts at epoch 2. At epoch 1 R7B matches AT-S4-BG and R7D matches R7C.")
+    if not args.evaluate and any(g in ROUND_NINE for g in args.groups):
+        print("Independent starts from ImageBind. New losses start at epoch 2. "
+              "R9D averages from epoch 3, first changes predictions at epoch 4.")
     if not args.evaluate and any(g in ROUND_EIGHT for g in args.groups):
         print("Independent training from ImageBind. R8A/B/C/D start at epoch 2, R8E at epoch 4.")
     if args.dry_run:
